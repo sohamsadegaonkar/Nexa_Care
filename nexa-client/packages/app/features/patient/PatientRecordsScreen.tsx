@@ -1,4 +1,4 @@
-import { useRouter } from 'solito/navigation'
+import { useLink, useRouter } from 'solito/navigation'
 import {
   Button,
   H2,
@@ -8,11 +8,12 @@ import {
   Separator,
   Spinner,
   Text,
+  useTheme,
   XStack,
   YStack,
 } from 'tamagui'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { RefreshControl, ScrollView } from 'react-native'
+import { RefreshControl, ScrollView, Text as NativeText } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import {
   NexaApiClient,
@@ -53,6 +54,8 @@ const CATEGORY_DEFINITIONS: Record<
 
 export default function PatientRecordsScreen() {
   const router = useRouter()
+  const theme = useTheme()
+  const treatmentAccessLink = useLink({ href: '/patient/treatment-access' })
   const insets = useSafeAreaInsets()
   const [categories, setCategories] = useState<PatientRecordCategoryItem[]>([])
   const [loading, setLoading] = useState(true)
@@ -208,6 +211,17 @@ export default function PatientRecordsScreen() {
             ? `Viewing all ${CATEGORY_DEFINITIONS[selectedCategory]?.label || selectedCategory} on file.`
             : 'Structured medical records grouped by clinical observation type.'}
         </Paragraph>
+        <NativeText
+          {...treatmentAccessLink}
+          role="link"
+          style={{
+            alignSelf: 'flex-start',
+            color: theme.blue11.val,
+            textDecorationLine: 'underline',
+          }}
+        >
+          Open Treatment Access
+        </NativeText>
       </YStack>
 
       <Separator />
