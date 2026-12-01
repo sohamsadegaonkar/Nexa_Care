@@ -1,0 +1,102 @@
+name: N2 NX-01 offline evidence
+on:
+  push:
+    branches: ['n2/evidence-0af80648-20261201']
+    paths: ['.github/workflows/n2-nx01-offline-evidence.yml']
+permissions:
+  contents: read
+jobs:
+  build-and-scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Check out the approved source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: '0af80648ae2dbec165e264badc4c6a213bd5422b'
+          persist-credentials: false
+      - name: Build the web runtime without publishing or deploying
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "0af80648ae2dbec165e264badc4c6a213bd5422b"
+          mkdir -p "$RUNNER_TEMP/nx01-private" "$RUNNER_TEMP/nx01-export"
+          docker buildx create --name nx01-evidence --driver docker-container --use
+          docker buildx build --platform linux/amd64 --target runtime \
+            -f nexa-client/Dockerfile.azure-staging \
+            --build-arg NEXT_PUBLIC_API_URL=https://nexa-stg-web.test-malaysia.malaysiawest.azurecontainerapps.io \
+            --build-arg API_PROXY_TARGET=https://nexa-stg-api.internal.test-malaysia.malaysiawest.azurecontainerapps.io \
+            --provenance=false --sbom=false \
+            --output "type=oci,dest=$RUNNER_TEMP/nx01-web.oci.tar" nexa-client
+          tar -xOf "$RUNNER_TEMP/nx01-web.oci.tar" index.json > "$RUNNER_TEMP/nx01-index.json"
+          digest=$(jq -er '.manifests | if length == 1 then .[0].digest else error("unexpected OCI index") end' "$RUNNER_TEMP/nx01-index.json")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          descriptor=$(tar -xOf "$RUNNER_TEMP/nx01-web.oci.tar" "blobs/sha256/${digest#sha256:}")
+          test "sha256:$(printf '%s' "$descriptor" | sha256sum | cut -d ' ' -f1)" = "$digest" || \
+            tar -xOf "$RUNNER_TEMP/nx01-web.oci.tar" "blobs/sha256/${digest#sha256:}" | sha256sum | cut -d ' ' -f1 | grep -Fx "${digest#sha256:}"
+          config=$(jq -er '.config.digest' <<< "$descriptor")
+          [[ "$config" =~ ^sha256:[0-9a-f]{64}$ ]]
+          tar -xOf "$RUNNER_TEMP/nx01-web.oci.tar" "blobs/sha256/${config#sha256:}" | sha256sum | cut -d ' ' -f1 | grep -Fx "${config#sha256:}"
+          jq -n --arg source "$(git rev-parse HEAD)" --arg revision "$GITHUB_SHA" --arg build_time "$(date -u +%FT%TZ)" \
+            --arg manifest "$digest" --arg config "$config" \
+            --arg index "sha256:$(sha256sum "$RUNNER_TEMP/nx01-index.json" | cut -d ' ' -f1)" \
+            --arg archive "sha256:$(sha256sum "$RUNNER_TEMP/nx01-web.oci.tar" | cut -d ' ' -f1)" \
+            '{scope:"offline web runtime; placeholder origins, not deployable",source:$source,workflow_commit:$revision,build_time:$build_time,platform:"linux/amd64",oci_manifest:$manifest,oci_config:$config,oci_index:$index,archive:$archive}' \
+            > "$RUNNER_TEMP/nx01-private/build.json"
+      - name: Scan the exported OCI archive and encrypt package evidence
+        shell: bash
+        env:
+          GRYPE_CHECK_FOR_APP_UPDATE: 'false'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          release=grype_0.121.3_linux_amd64.tar.gz
+          root=https://github.com/anchore/grype/releases/download/v0.121.3
+          curl -fsSL --retry 3 --max-time 120 -O "$root/$release"
+          curl -fsSL --retry 3 --max-time 90 -O "$root/grype_0.121.3_checksums.txt"
+          grep -E "  ${release//./\\.}$" grype_0.121.3_checksums.txt | sha256sum -c -
+          tar -xzf "$release" grype
+          ./grype version -o json > nx01-private/grype-version.json
+          ./grype "oci-archive:$RUNNER_TEMP/nx01-web.oci.tar" -o json > nx01-private/grype.json
+          jq -e --slurpfile build nx01-private/build.json \
+            '(.matches|type=="array") and (.source.target as $img | $img.imageID == $build[0].oci_config or (($img.manifestDigest // $img.manifest_digest // "") == $build[0].oci_manifest))' \
+            nx01-private/grype.json >/dev/null
+          cat > nx01-recipient.pem <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEHTCCAoWgAwIBAgIUCMExBnkzqdyqeY6dKB+iYGPfyH4wDQYJKoZIhvcNAQEL
+          BQAwHjEcMBoGA1UEAwwTTmV4YSBOWC0wMSBldmlkZW5jZTAeFw0yNjEyMDEwODEw
+          MzFaFw0yNzAxMzAwODEwMzFaMB4xHDAaBgNVBAMME05leGEgTlgtMDEgZXZpZGVu
+          Y2UwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGKAoIBgQDBtZ6GaqxRDGonm6HG
+          bl0J+QKYop7UWUBAeus4ZVicOTW5/iLx5hO6DUUBM0xr3nSMdMExKsjeTkzKPnZP
+          Ivs+lQbvml5A5ld7X1ulFNffdu3X+2D8ICfFTtHaXoYfkHk+kH7FJ0GWsSyhRtHD
+          Rr+9Ne//p/Va2URKkxwZKw3C+0yR1hfL6mQdOOKeJLJV+F8y2JMSQK7Y1197q9DF
+          /khXFP4CaZgqqmVW+Ii9CVuNxFFG1TUG3PZEdFor7g/6ndoeD9Dd7iHxHyZScyop
+          hp40XwEZuyDTBYOMbrewbcIl7Ar0Ugu3HmBbOYY9F8XNGn7sXFTEHts6aW75cD2F
+          /e9D+FeK8QAB3ri/pmKiETsexiNrtbzi9IItmCSrA0CtlsJYZmE47S9BbbXtdj9q
+          A+rGGlXgip5T5pVfm8eBegkHCuVR6CcVKybgpGBlcO82iPxOWn6Y32NZWLsa2EF5
+          2pMlF4MCG712P6jGcgsPemOGERi8LRkgJsWBw31NLdIztB8CAwEAAaNTMFEwHQYD
+          VR0OBBYEFMnARCVcZNeZuMPsiQY1qzD1eFVkMB8GA1UdIwQYMBaAFMnARCVcZNeZ
+          uMPsiQY1qzD1eFVkMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGB
+          AEwDu2MQS2QPV1NN9b2BVfC1Hoc0JzxeX/TuNspTCUKVJkj/iiuA/XyeFSfyHYoD
+          /L//7IvWqLVd/sjY4dPlNwbhNeXz1q3q/eIwZGiGEzy88LnQD5fZjhcPFnIRvEQk
+          /o7Adaiy8UUMCmGMcnHqToo/ON29n/xzXArH2nXxY61zjNAYb46pZUaJd2HpUx4M
+          yiDOhfcbCfTiu7ZHoJA1xxe9d6T9eiCgV11kAHN7+GAJ1DYj6dnafTiv0goL6h6K
+          qrlGBNZeXyiuxNbEl/NKddSYNSIzfGONb8OscJbA4mXmSi5xBNr1IiyFa08UPpI/
+          CG9Za11Ap0zVFqq5KrngaGaSwKNzmdjAiszXE6lzutd3H7rTaOs+VjS/kZofcAqD
+          aKzFBAUnW5JaZIsBFU46KeuOF+QxVCWGR1v8bTF+wVEJD3wS37+xDlDKcuGesxeT
+          M9gBKOHv1DE5LzwJbnqhS4R9hLTecNXM8TD8rstL6flbvpukpxPHkdtSip9puLqI
+          LA==
+          -----END CERTIFICATE-----
+          CERT
+          tar -czf nx01-package-report.tar.gz -C nx01-private build.json grype-version.json grype.json
+          openssl cms -encrypt -binary -aes-256-gcm -in nx01-package-report.tar.gz \
+            -outform DER -out nx01-export/nx01-evidence.cms nx01-recipient.pem
+          cp nx01-private/build.json nx01-export/build.json
+          rm -f nx01-package-report.tar.gz
+      - name: Retain encrypted evidence and build identifiers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: nx01-0af80648-offline-evidence
+          path: ${{ runner.temp }}/nx01-export/
+          if-no-files-found: error
+          retention-days: 7
