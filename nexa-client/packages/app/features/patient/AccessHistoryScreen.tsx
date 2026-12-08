@@ -22,7 +22,7 @@ interface AccessHistoryEntry {
   doctor_name: string
   hospital_name: string
   purpose: string
-  accessed_at: string
+  accessed_at?: string | null
   data_categories: string[]
   is_break_glass: boolean
   flag: 'BREAK_GLASS_ACCESS' | 'ROUTINE_ACCESS'
@@ -77,9 +77,17 @@ function humanizeValue(value: string): string {
   )
 }
 
-function formatExactTimestamp(value: string): string {
+const ACTIVITY_TIME_UNAVAILABLE = 'Activity time unavailable'
+
+function parseActivityDate(value: string | null | undefined): Date | null {
+  if (typeof value !== 'string' || !value.trim()) return null
   const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return 'Time unavailable'
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function formatExactTimestamp(value: string | null | undefined): string {
+  const date = parseActivityDate(value)
+  if (!date) return ACTIVITY_TIME_UNAVAILABLE
 
   const datePart = new Intl.DateTimeFormat('en-IN', {
     day: '2-digit',
@@ -96,9 +104,9 @@ function formatExactTimestamp(value: string): string {
   return `${datePart} · ${timePart}`
 }
 
-function formatRelativeTimestamp(value: string): string {
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return 'Time unavailable'
+function formatRelativeTimestamp(value: string | null | undefined): string {
+  const date = parseActivityDate(value)
+  if (!date) return ACTIVITY_TIME_UNAVAILABLE
 
   const differenceMs = Date.now() - date.getTime()
   if (differenceMs < 0) return 'Just now'
@@ -197,6 +205,10 @@ export default function AccessHistoryScreen({ history: initialHistory }: AccessH
     const purpose = humanizeValue(item.purpose || '')
     const exactTimestamp = formatExactTimestamp(item.accessed_at)
     const relativeTimestamp = formatRelativeTimestamp(item.accessed_at)
+    const spokenTimestamp =
+      exactTimestamp === ACTIVITY_TIME_UNAVAILABLE
+        ? 'Activity time unavailable.'
+        : `Activity recorded on ${exactTimestamp}.`
 
     return (
       <View
@@ -206,7 +218,7 @@ export default function AccessHistoryScreen({ history: initialHistory }: AccessH
         }}
         collapsable={false}
         accessible
-        aria-label={`${accessLabel} by ${doctorName} at ${hospitalName} on ${exactTimestamp} for ${purpose}.`}
+        aria-label={`${accessLabel} by ${doctorName} at ${hospitalName} for ${purpose}. ${spokenTimestamp}`}
       >
         <Surface
           minHeight={168}
@@ -335,6 +347,10 @@ export default function AccessHistoryScreen({ history: initialHistory }: AccessH
           eyebrow="YOUR CARE ACTIVITY"
           description="Every time a provider accesses your data, it's recorded here."
         />
+        <Paragraph color="$nexaSecondary" size="$3">
+          These entries show past activity. They don’t tell you whether someone can access your
+          records now. To review access you manage, go to Treatment Access.
+        </Paragraph>
       </YStack>
 
       <View style={{ flex: 1 }}>

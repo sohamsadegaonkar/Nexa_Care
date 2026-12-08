@@ -67,6 +67,7 @@ const mockGrants: PatientConsentHistoryItem[] = [
 describe('PatientTreatmentAccessScreen', () => {
   beforeEach(() => {
     vi.resetAllMocks()
+    vi.spyOn(NexaApiClient, 'myOriginalRequests').mockResolvedValue([])
     vi.spyOn(NexaApiClient, 'getSelfConsentHistory').mockResolvedValue(mockGrants)
     vi.spyOn(NexaApiClient, 'revokeSelfConsentGrant').mockResolvedValue({
       public_ref: mockGrants[0].public_ref,
@@ -89,6 +90,49 @@ describe('PatientTreatmentAccessScreen', () => {
     expect(screen.getByText('ACTIVE')).toBeTruthy()
     expect(screen.getByText('EXPIRED')).toBeTruthy()
     expect(screen.getByText('REVOKED')).toBeTruthy()
+  })
+
+  it('keeps a single session section during loading and failure, without empty results', async () => {
+    vi.mocked(NexaApiClient.getSelfConsentHistory).mockRejectedValueOnce(new Error('Session feed unavailable'))
+    renderWithTamagui(<PatientTreatmentAccessScreen />)
+
+    expect(screen.getByRole('heading', { level: 3, name: 'Treatment session access' })).toBeTruthy()
+    expect(screen.getByRole('status').textContent).toContain('Loading treatment access records')
+    expect(await screen.findByText('Session feed unavailable')).toBeTruthy()
+    expect(screen.getByText('Original document access')).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: /^(Active|Past) Treatment Access$/ })).toBeNull()
+    expect(screen.queryByText(/No (active|past) treatment sessions/)).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Try Again' }))
+    expect(await screen.findByRole('heading', { level: 3, name: 'Past Treatment Access' })).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: 'Treatment session access' })).toBeNull()
+  })
+
+  it('keeps the informational distinction during a session failure without adding an action', async () => {
+    vi.mocked(NexaApiClient.getSelfConsentHistory).mockRejectedValueOnce(new Error('Session feed unavailable'))
+    renderWithTamagui(<PatientTreatmentAccessScreen />)
+
+    const helpCopy =
+      'A request to view an original report is separate from access for a treatment session. ' +
+      'Check the details under the corresponding section before deciding.'
+    expect(screen.getByText(helpCopy)).toBeTruthy()
+    expect(await screen.findByText('Session feed unavailable')).toBeTruthy()
+    expect(screen.getAllByText(helpCopy)).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: /treatment session|original report/i })).toBeNull()
+    expect(screen.queryByRole('link', { name: /treatment session|original report/i })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Try Again' })).toBeTruthy()
+    expect(NexaApiClient.myOriginalRequests).toHaveBeenCalledTimes(1)
+    expect(NexaApiClient.getSelfConsentHistory).toHaveBeenCalledTimes(1)
+  })
+
+  it('shows bounded empty copy inside both sections when the session read succeeds', async () => {
+    vi.mocked(NexaApiClient.getSelfConsentHistory).mockResolvedValueOnce([])
+    renderWithTamagui(<PatientTreatmentAccessScreen />)
+
+    expect(await screen.findByRole('heading', { level: 3, name: 'Active Treatment Access' })).toBeTruthy()
+    expect(screen.getByRole('heading', { level: 3, name: 'Past Treatment Access' })).toBeTruthy()
+    expect(screen.getByText('No active treatment sessions in the current list.')).toBeTruthy()
+    expect(screen.getByText('No past treatment sessions in the current list.')).toBeTruthy()
   })
 
   it('renders Revoke Access button only for active grants', async () => {

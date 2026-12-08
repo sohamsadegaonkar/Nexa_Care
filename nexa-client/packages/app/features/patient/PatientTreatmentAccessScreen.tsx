@@ -144,6 +144,11 @@ export default function PatientTreatmentAccessScreen() {
         </Button>
       </XStack>
 
+      <Paragraph color="$color10" size="$3">
+        A request to view an original report is separate from access for a treatment session.
+        Check the details under the corresponding section before deciding.
+      </Paragraph>
+
       <OriginalDocumentDecisions />
       <Separator />
 
@@ -168,37 +173,44 @@ export default function PatientTreatmentAccessScreen() {
         </YStack>
       )}
 
-      {/* Loading & Error States */}
-      {loading && (
-        <YStack alignItems="center" justifyContent="center" padding="$6" gap="$3">
-          <Spinner size="large" color="$color11" />
-          <Paragraph color="$color10">Loading treatment access records...</Paragraph>
-        </YStack>
-      )}
-
-      {error && !loading && (
-        <YStack
-          backgroundColor="$red2"
-          borderColor="$red7"
-          borderWidth={1}
-          borderRadius="$4"
-          padding="$4"
-          gap="$2"
-          role="alert"
-        >
-          <Paragraph color="$red11" fontWeight="600">
-            {error}
-          </Paragraph>
-          <Button
-            theme="red"
-            size="$3"
-            minHeight={44}
-            alignSelf="flex-start"
-            onPress={() => void loadHistory()}
-            aria-label="Try Again"
-          >
-            Try Again
-          </Button>
+      {/* Keep session results separate from the independently loaded document requests. */}
+      {(loading || error) && (
+        <YStack gap="$3">
+          <H3 color="$color" size="$5">
+            Treatment session access
+          </H3>
+          {loading ? (
+            <YStack alignItems="center" justifyContent="center" padding="$6" gap="$3">
+              <Spinner size="large" color="$color11" />
+              <Paragraph color="$color10" role="status">
+                Loading treatment access records...
+              </Paragraph>
+            </YStack>
+          ) : (
+            <YStack
+              backgroundColor="$red2"
+              borderColor="$red7"
+              borderWidth={1}
+              borderRadius="$4"
+              padding="$4"
+              gap="$2"
+              role="alert"
+            >
+              <Paragraph color="$red11" fontWeight="600">
+                {error}
+              </Paragraph>
+              <Button
+                theme="red"
+                size="$3"
+                minHeight={44}
+                alignSelf="flex-start"
+                onPress={() => void loadHistory()}
+                aria-label="Try Again"
+              >
+                Try Again
+              </Button>
+            </YStack>
+          )}
         </YStack>
       )}
 
@@ -218,7 +230,7 @@ export default function PatientTreatmentAccessScreen() {
                 alignItems="center"
               >
                 <Paragraph color="$color10">
-                  No active treatment sessions. You have not granted ongoing access to any clinician.
+                  No active treatment sessions in the current list.
                 </Paragraph>
               </YStack>
             ) : (
@@ -349,7 +361,7 @@ export default function PatientTreatmentAccessScreen() {
                 padding="$4"
                 alignItems="center"
               >
-                <Paragraph color="$color10">No past treatment sessions on file.</Paragraph>
+                <Paragraph color="$color10">No past treatment sessions in the current list.</Paragraph>
               </YStack>
             ) : (
               historicalGrants.map((grant) => {
