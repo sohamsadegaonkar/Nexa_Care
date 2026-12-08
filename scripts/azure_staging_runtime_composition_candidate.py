@@ -119,6 +119,8 @@ _PROBES: tuple[_ProbeSpec, ...] = (
 _T = TypeVar("_T")
 _PROBE_TIMEOUT_SECONDS = 35
 _OCR_PROBE_TIMEOUT_SECONDS = 125
+_SCANNER_STARTUP_TIMEOUT_SECONDS = 45
+_SCANNER_STARTUP_RETRY_SECONDS = 1
 
 
 async def _step(
@@ -136,6 +138,19 @@ async def _step(
         # Do not propagate service URLs, token errors, or payloads to logs.
         # asyncio.CancelledError remains uncaught.
         raise RuntimePreflightError(error_code) from None
+
+
+async def _await_scanner_ready(settings: Mapping[str, str]) -> None:
+    # The scanner and API start in parallel. Retry only a configured scanner
+    # that is not ready yet, with the entire wait bounded by the caller.
+    # The existing health check still requires a usable signature database.
+    while True:
+        status = await patient_source_scanner_health(settings)
+        if status == ("configured", "ready"):
+            return
+        if status != ("configured", "unavailable"):
+            raise RuntimePreflightError("AZURE_STAGING_SCANNER_UNVERIFIED")
+        await asyncio.sleep(_SCANNER_STARTUP_RETRY_SECONDS)
 
 
 async def _postgres(settings: Mapping[str, str]) -> str:
@@ -246,11 +261,11 @@ async def check_azure_staging_runtime_composition(
 
     head = await _step("AZURE_STAGING_POSTGRES_UNVERIFIED", lambda: _postgres(values))
     await _step("AZURE_STAGING_REDIS_UNVERIFIED", lambda: _redis(values))
-    scanner = await _step(
-        "AZURE_STAGING_SCANNER_UNVERIFIED", lambda: patient_source_scanner_health(values)
+    await _step(
+        "AZURE_STAGING_SCANNER_UNVERIFIED",
+        lambda: _await_scanner_ready(values),
+        timeout_seconds=_SCANNER_STARTUP_TIMEOUT_SECONDS,
     )
-    if scanner != ("configured", "ready"):
-        raise RuntimePreflightError("AZURE_STAGING_SCANNER_UNVERIFIED")
 
     await _step(
         "AZURE_STAGING_CATALOG_KEY_METADATA_UNVERIFIED",

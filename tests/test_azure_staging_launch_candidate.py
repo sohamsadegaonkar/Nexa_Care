@@ -66,9 +66,16 @@ def test_actual_launcher_prepares_real_provider_stack_then_denies_without_io(io_
 def test_normal_cli_fails_closed_with_real_module_rules():
     # A real subprocess invokes the same module as the deployment template;
     # its static Azure-only preparation may not create a provider client or exec.
+    child_env = environment() | {"PYTHONPATH": os.environ.get("PYTHONPATH", "")}
+    if os.name == "nt":
+        # Windows needs these OS paths for Winsock initialization. Keep the
+        # child isolated from the parent's provider settings and credentials.
+        for key in ("SystemRoot", "WINDIR"):
+            if key in os.environ:
+                child_env[key] = os.environ[key]
     proc = subprocess.run(
-        [sys.executable, "-m", "scripts.start_azure_staging_api"],
-        env=environment() | {"PYTHONPATH": os.environ.get("PYTHONPATH", "")},
+        [sys.executable, "-B", "-m", "scripts.start_azure_staging_api"],
+        env=child_env,
         cwd=Path(__file__).resolve().parents[1],
         capture_output=True, text=True, check=False, timeout=10,
     )

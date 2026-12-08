@@ -180,7 +180,8 @@ async def test_failed_dependency_does_not_run_any_azure_operation(services, boun
 
 
 @pytest.mark.asyncio
-async def test_scanner_state_not_ready_blocks_even_if_metadata_could_succeed(services, bound):
+async def test_scanner_state_not_ready_blocks_even_if_metadata_could_succeed(services, bound, monkeypatch):
+    monkeypatch.setattr(composition, "_SCANNER_STARTUP_TIMEOUT_SECONDS", 0.01, raising=False)
     services.scanner.return_value = ("configured", "unavailable")
     with pytest.raises(composition.RuntimePreflightError, match="^AZURE_STAGING_SCANNER_UNVERIFIED$"):
         await composition.check_azure_staging_runtime_composition(azure_config(), probes=bound, catalog=PIN)
@@ -385,4 +386,40 @@ async def test_wrapping_binding_is_not_invoked_when_other_required_provider_is_m
         )
     assert refused.value.issues == ("AZURE_CATALOG_ARTIFACT_SIGNATURE_PROBE_REQUIRED",)
     assert not wrapping_sdk.actions
+    bound.blob_round_trip.assert_not_awaited()
+
+
+async def test_scanner_can_become_ready_during_cold_start(services, bound, monkeypatch):
+    monkeypatch.setattr(composition, "_SCANNER_STARTUP_RETRY_SECONDS", 0, raising=False)
+    services.scanner.side_effect = [("configured", "unavailable"), ("configured", "ready")]
+    report = await composition.check_azure_staging_runtime_composition(azure_config(), probes=bound, catalog=PIN)
+    assert "clamd" in report.observed_checks
+    assert services.scanner.await_count == 2
+    services.metadata.assert_awaited_once()
+
+
+async def test_unconfigured_scanner_fails_without_retry_or_provider_io(services, bound):
+    services.scanner.side_effect = [("unavailable", "unavailable"), ("configured", "ready")]
+    with pytest.raises(composition.RuntimePreflightError, match="^AZURE_STAGING_SCANNER_UNVERIFIED$"):
+        await composition.check_azure_staging_runtime_composition(azure_config(), probes=bound, catalog=PIN)
+    services.scanner.assert_awaited_once()
+    services.metadata.assert_not_awaited()
+    bound.blob_round_trip.assert_not_awaited()
+
+
+async def test_scanner_probe_deadline_cancels_hung_health_check(services, bound, monkeypatch):
+    monkeypatch.setattr(composition, "_SCANNER_STARTUP_TIMEOUT_SECONDS", 0.01, raising=False)
+    finalized = asyncio.Event()
+
+    async def hung_probe(_settings):
+        try:
+            await asyncio.Future()
+        finally:
+            finalized.set()
+
+    services.scanner.side_effect = hung_probe
+    with pytest.raises(composition.RuntimePreflightError, match="^AZURE_STAGING_SCANNER_UNVERIFIED$"):
+        await composition.check_azure_staging_runtime_composition(azure_config(), probes=bound, catalog=PIN)
+    assert finalized.is_set()
+    services.metadata.assert_not_awaited()
     bound.blob_round_trip.assert_not_awaited()
