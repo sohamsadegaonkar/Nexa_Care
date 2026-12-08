@@ -340,6 +340,15 @@ export function DocumentPreview({
       flex={1}
       gap="$2"
     >
+      <YStack gap="$1" paddingHorizontal="$2">
+        <Text fontSize="$2" color="$color10">
+          ALPHA · Extracted fields need clinical verification.
+        </Text>
+        <Text fontSize="$3">
+          {pageFields.length} extracted field {pageFields.length === 1 ? 'candidate' : 'candidates'} on this page
+        </Text>
+      </YStack>
+
       {/* ── Page thumbnails sidebar ─────────────────────────────────── */}
       {totalPages > 1 && (
         <ScrollView
