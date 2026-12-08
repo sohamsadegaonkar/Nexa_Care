@@ -17,6 +17,14 @@ vi.mock('expo-router', () => ({
 
 vi.mock('solito/navigation', () => ({
   useRouter: () => ({ push }),
+  useLink: ({ href }: { href: string }) => ({
+    href,
+    role: 'link',
+    onPress: (event: React.MouseEvent) => {
+      event.preventDefault()
+      push(href)
+    },
+  }),
 }))
 
 vi.mock('next/navigation', () => ({
@@ -189,12 +197,23 @@ describe('PatientLongitudinalRecords UX Suite', () => {
       expect(await screen.findByText('Vitals')).toBeTruthy()
       expect(screen.getByText('Latest: BP: 120/80 mmHg')).toBeTruthy()
 
+      const overviewLink = screen.getByRole('link', { name: 'Open Treatment Access' })
+      expect(overviewLink.tagName).toBe('A')
+      expect(overviewLink).toHaveAttribute('href', '/patient/treatment-access')
+      overviewLink.focus()
+      expect(overviewLink).toHaveFocus()
+
       // Click on Vitals category to drill down
       fireEvent.click(screen.getByText('Vitals'))
 
       expect(await screen.findByText('← All Categories')).toBeTruthy()
       expect(await screen.findByText('BP')).toBeTruthy()
       expect(screen.getByText('120/80 mmHg')).toBeTruthy()
+      const categoryLink = screen.getByRole('link', { name: 'Open Treatment Access' })
+      expect(categoryLink).toHaveAttribute('href', '/patient/treatment-access')
+      fireEvent.click(categoryLink)
+      expect(push).toHaveBeenCalledTimes(1)
+      expect(push).toHaveBeenCalledWith('/patient/treatment-access')
     })
 
     it('supports in-category search, differentiated empty states, and reset action', async () => {
@@ -301,6 +320,10 @@ describe('PatientLongitudinalRecords UX Suite', () => {
       fireEvent.click(await screen.findByText('Vitals'))
 
       expect(await screen.findByText('Failed to load vitals')).toBeTruthy()
+      expect(screen.getByRole('link', { name: 'Open Treatment Access' })).toHaveAttribute(
+        'href',
+        '/patient/treatment-access'
+      )
       const retryBtn = screen.getByText('Retry')
       fireEvent.click(retryBtn)
 

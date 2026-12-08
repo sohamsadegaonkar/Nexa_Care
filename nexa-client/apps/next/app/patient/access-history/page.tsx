@@ -27,6 +27,7 @@ import {
 } from '@tamagui/lucide-icons'
 import { usePatientAuthSession } from 'app/services/patientAuthSession'
 import { apiClient } from 'app/utils/apiClient'
+import { formatActivityTime } from './formatActivityTime'
 
 interface AccessHistoryEntry {
   audit_id: string
@@ -34,7 +35,7 @@ interface AccessHistoryEntry {
   doctor_name: string
   hospital_name: string
   purpose: string
-  accessed_at: string
+  accessed_at?: string | null
   data_categories: string[]
   is_break_glass: boolean
   flag: 'BREAK_GLASS_ACCESS' | 'ROUTINE_ACCESS'
@@ -120,6 +121,10 @@ export default function PatientAccessHistoryPage() {
           </Text>
           <Paragraph color="$nexaSecondary" fontSize={14}>
             See when healthcare professionals accessed your information. Each routine access requires patient consent; emergency access is recorded with the clinician's stated reason.
+          </Paragraph>
+          <Paragraph color="$nexaSecondary" fontSize={14}>
+            These entries show past activity. They don’t tell you whether someone can access your
+            records now. To review access you manage, go to Treatment Access.
           </Paragraph>
         </YStack>
 
@@ -292,12 +297,7 @@ export default function PatientAccessHistoryPage() {
                   <XStack alignItems="center" gap="$1.5">
                     <Clock size={14} color="$nexaSecondary" />
                     <Text fontSize={12} color="$nexaSecondary" fontWeight="600">
-                      {item.accessed_at
-                        ? new Date(item.accessed_at).toLocaleString('en-IN', {
-                            dateStyle: 'medium',
-                            timeStyle: 'short',
-                          })
-                        : 'Recent'}
+                      {formatActivityTime(item.accessed_at)}
                     </Text>
                   </XStack>
                 </XStack>

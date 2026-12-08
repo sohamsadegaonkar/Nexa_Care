@@ -91,6 +91,22 @@ describe('AccessHistoryScreen', () => {
     expect(screen.getByText('Lab results')).toBeTruthy()
   })
 
+  it('explains that history is not current access without adding a link', async () => {
+    vi.mocked(apiClient.get).mockResolvedValue({
+      data: { access_history: [entry], next_cursor: null },
+    })
+    renderWithTamagui(<AccessHistoryScreen />)
+
+    expect(await screen.findByText('Dr. Meera Joshi')).toBeTruthy()
+    expect(
+      screen.getByText(
+        'These entries show past activity. They don’t tell you whether someone can access your ' +
+          'records now. To review access you manage, go to Treatment Access.'
+      )
+    ).toBeTruthy()
+    expect(screen.queryByRole('link', { name: /Treatment Access/i })).toBeNull()
+  })
+
   it('supports a direct response', async () => {
     vi.mocked(apiClient.get).mockResolvedValue({
       access_history: [entry],
@@ -149,13 +165,31 @@ describe('AccessHistoryScreen', () => {
     expect(screen.getByText('Emergency care')).toBeTruthy()
   })
 
-  it('shows Time unavailable for a malformed timestamp', () => {
+  it('shows Activity time unavailable for a malformed timestamp', () => {
     vi.mocked(apiClient.get).mockReturnValue(new Promise(() => undefined))
     renderWithTamagui(
       <AccessHistoryScreen history={[{ ...entry, accessed_at: 'not-a-timestamp' }]} />
     )
 
-    expect(screen.getAllByText('Time unavailable')).toHaveLength(2)
+    expect(screen.getAllByText('Activity time unavailable')).toHaveLength(2)
+  })
+
+  it.each([
+    ['null', null],
+    ['missing', undefined],
+    ['blank', '  '],
+  ])('does not invent a timestamp when the API field is %s', async (_label, accessedAt) => {
+    const { accessed_at: _fixtureDate, ...rowWithoutDate } = entry
+    const row = accessedAt === undefined ? rowWithoutDate : { ...rowWithoutDate, accessed_at: accessedAt }
+    vi.mocked(apiClient.get).mockResolvedValue({
+      data: { access_history: [row], next_cursor: null },
+    })
+    renderWithTamagui(<AccessHistoryScreen />)
+
+    expect(await screen.findAllByText('Activity time unavailable')).toHaveLength(2)
+    const accessibleRow = screen.getByLabelText(/Routine access.*Activity time unavailable/i)
+    expect(accessibleRow.getAttribute('aria-label')).not.toMatch(/1970/)
+    expect(screen.queryByText(/1970/)).toBeNull()
   })
 
   it('keeps repeated legitimate accesses with distinct audit IDs visible', () => {
