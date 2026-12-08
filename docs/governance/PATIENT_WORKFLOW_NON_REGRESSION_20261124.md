@@ -44,3 +44,16 @@ The Azure templates and runbook document separate runtime and migrator roles,
 staging-only connection validation and versioned secret references. The
 Azure development-only providers remain restricted by the existing runtime
 qualification rules. [Azure architecture and release gates](../runbooks/AZURE_STAGING_ARCHITECTURE.md)
+
+### Azure-only staging: existing-user sign-in boundary
+
+The Azure-only patient sign-in lane uses a configured Supabase project reference and a
+publishable key for the two hosted Auth OTP endpoints only. It disables account creation,
+uses no shared provider session and never uses the privileged legacy client. The canonical
+phone allowlist, rate limiter, verified phone, active subject link and Nexa session/device
+checks still apply. Legacy operations remain unavailable on this path; do not treat that
+as production feature parity or bypass it. Clinical fixtures stay on isolated synthetic
+stores. No accounts, phone numbers, OTPs or keys belong in source or logs.
+
+The app launcher remains closed until hosted qualification. This change does not configure
+or qualify a Supabase project, approve SMS, connect legacy records, or authorize deployment.

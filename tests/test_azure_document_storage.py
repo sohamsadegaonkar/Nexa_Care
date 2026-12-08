@@ -204,3 +204,108 @@ async def test_exact_size_enforced_for_patient_original_retrieval(fake_cloud):
             await storage.get_patient_document_bytes(
                 saved.storage_ref, patient_id=PATIENT, expected_size=size
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tenant", [None, TENANT], ids=["patient-self", "tenant-owned"])
+async def test_synthetic_s3_to_blob_pointer_recovery(fake_cloud, monkeypatch, tmp_path, tenant):
+    """Real adapter crypto, fake cloud clients, disposable SQLite pointer ledger.
+
+    The receipt survives an interruption after readback; the primary pointer
+    does not change until a separate compare-and-swap succeeds. This models a
+    specific interruption window, not crash-safe Blob creation in production.
+    """
+    import hashlib
+    import io
+    import sqlite3
+
+    from app.services import document_storage as legacy
+
+    source_objects = {}
+
+    def put_object(**kwargs):
+        assert kwargs["ServerSideEncryption"] == "aws:kms"
+        source_objects[kwargs["Key"]] = kwargs["Body"]
+
+    def get_object(**kwargs):
+        return {"Body": io.BytesIO(source_objects[kwargs["Key"]])}
+
+    client = SimpleNamespace(put_object=put_object, get_object=get_object)
+    monkeypatch.setattr(
+        legacy, "importlib",
+        SimpleNamespace(import_module=lambda name: SimpleNamespace(client=lambda *_a, **_kw: client)
+                        if name == "boto3" else pytest.fail(f"Unexpected SDK: {name}")),
+    )
+    old = legacy.S3EncryptedDocumentStorage(DocumentStorageConfig(
+        provider="s3", environment="test", encryption_key=base64.urlsafe_b64encode(b"s" * 32).decode(),
+        s3_bucket="synthetic-legacy-fixture", s3_region="ap-south-1", s3_kms_key_id="synthetic-only",
+    ))
+    new = get_document_storage()
+    owner = {"patient_id": PATIENT}
+    if tenant:
+        owner["tenant_id"] = tenant
+
+    async def put(adapter, data):
+        method = adapter.put_document if tenant else adapter.put_patient_document
+        return await method(data, mime_type="application/pdf", **owner)
+
+    async def read(adapter, reference, **override):
+        method = adapter.get_document_bytes if tenant else adapter.get_patient_document_bytes
+        return await method(reference, **(owner | override))
+
+    def verify(payload, manifest):
+        assert hashlib.sha256(payload).hexdigest() == manifest.content_hash
+        assert len(payload) == manifest.size
+        assert manifest.mime_type == "application/pdf"
+
+    source = await put(old, PAYLOAD)
+    source_snapshot = dict(source_objects)
+    dbfile = tmp_path / "synthetic-pointer.sqlite"
+    with sqlite3.connect(dbfile) as db:
+        db.execute("CREATE TABLE pointers (id INTEGER PRIMARY KEY, ref TEXT NOT NULL, rev INTEGER)")
+        db.execute("CREATE TABLE verified (source TEXT PRIMARY KEY, destination TEXT NOT NULL)")
+        db.execute("INSERT INTO pointers VALUES (1, ?, 1)", (source.storage_ref,))
+    data = await read(old, source.storage_ref)
+    verify(data, source)
+    destination = await put(new, data)
+    verify(await read(new, destination.storage_ref), destination)
+    assert (destination.content_hash, destination.size, destination.mime_type) == (
+        source.content_hash, source.size, source.mime_type
+    )
+    assert next(iter(source_objects.values())) != next(iter(fake_cloud.objects.values()))
+    with pytest.raises(DocumentStorageError, match="ownership"):
+        await read(new, destination.storage_ref, patient_id=OTHER)
+    with pytest.raises(DocumentStorageError, match="ownership"):
+        await read(old, source.storage_ref, patient_id=OTHER)
+    if tenant:
+        for adapter, document in ((new, destination), (old, source)):
+            with pytest.raises(DocumentStorageError, match="ownership"):
+                await read(adapter, document.storage_ref, tenant_id=OTHER)
+    with sqlite3.connect(dbfile) as db:
+        db.execute("INSERT INTO verified VALUES (?, ?)", (source.storage_ref, destination.storage_ref))
+
+    # Interrupt a promotion before committing it; open a new connection for retry.
+    db = sqlite3.connect(dbfile)
+    db.execute("UPDATE pointers SET ref = ?, rev = 2 WHERE id = 1 AND ref = ? AND rev = 1",
+               (destination.storage_ref, source.storage_ref))
+    db.close()
+    with sqlite3.connect(dbfile) as db:
+        assert db.execute("SELECT ref, rev FROM pointers").fetchone() == (source.storage_ref, 1)
+        (retry_ref,) = db.execute("SELECT destination FROM verified WHERE source = ?",
+                                 (source.storage_ref,)).fetchone()
+        assert retry_ref == destination.storage_ref
+        verify(await read(new, retry_ref), source)
+        promote = "UPDATE pointers SET ref = ?, rev = 2 WHERE id = 1 AND ref = ? AND rev = 1"
+        assert db.execute(promote, (retry_ref, source.storage_ref)).rowcount == 1
+        assert db.execute(promote, (retry_ref, source.storage_ref)).rowcount == 0
+        assert db.execute("SELECT ref, rev FROM pointers").fetchone() == (retry_ref, 2)
+    assert [name for name, _ in fake_cloud.calls if name == "write"] == ["write"]
+
+    verify(await read(old, source.storage_ref), source)
+    with sqlite3.connect(dbfile) as db:
+        assert db.execute(
+            "UPDATE pointers SET ref = ?, rev = 3 WHERE id = 1 AND ref = ? AND rev = 2",
+            (source.storage_ref, destination.storage_ref),
+        ).rowcount == 1
+        assert db.execute("SELECT ref, rev FROM pointers").fetchone() == (source.storage_ref, 3)
+    assert source_objects == source_snapshot

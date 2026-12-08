@@ -72,6 +72,12 @@ from app.api.v2.registration_recovery_review_routes import (
 )
 from app.api.v2.review_routes import router as review_v2_router
 from app.api.v2.role_routes import router as role_v2_router
+from app.core.azure_staging_runtime_scope import (
+    AzureStagingRequestScopeMiddleware,
+    AzureStagingRuntimeScope,
+    bind_azure_staging_scope,
+    has_qualified_azure_staging_scope,
+)
 from app.core.client_ip import trusted_proxy_networks
 from app.core.config import (
     get_database_config,
@@ -85,6 +91,7 @@ from app.core.config import (
 from app.core.database import get_async_engine, get_db_session, get_session_factory
 from app.core.production_runtime import (
     MAX_UPLOAD_BYTES_HARD_LIMIT,
+    RuntimePreflightError,
     RuntimePreflightReport,
     get_operations_auth_token,
     run_production_startup_preflight,
@@ -271,11 +278,68 @@ async def _stop_worker(
         )
 
 
+def _assert_fresh_staging_clients() -> None:
+    # Avoid letting settings validated against a separate probe resolve
+    # process caches populated for a different database or Redis target.
+    from app.core.redis import get_redis_client as sync_redis
+
+    for factory in (get_async_engine, get_session_factory, get_async_redis_client, sync_redis):
+        if factory.cache_info().currsize:
+            raise RuntimePreflightError("AZURE_STAGING_REQUIRES_FRESH_PROCESS")
+
+
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    """Fail closed before traffic, then supervise all long-running workers."""
+    """Activate the isolated application only with a bound qualification candidate."""
+    candidate = getattr(application.state, "azure_startup_candidate", None)
+    if candidate is None and os.getenv("NEXA_AZURE_STAGING_PROFILE") != "azure-only":
+        async with _running_lifespan(application):
+            yield
+        return
 
-    get_supabase_config()
+    from scripts.azure_staging_launch_candidate import AzureStagingLaunchCandidate
+
+    if type(candidate) is not AzureStagingLaunchCandidate:
+        # The normal launcher still holds until hosted qualification is authorized.
+        raise RuntimePreflightError("AZURE_ONLY_STAGING_HOSTED_QUALIFICATION_REQUIRED")
+    if not candidate.matches_runtime_settings(os.environ):
+        raise RuntimePreflightError("AZURE_STAGING_SETTINGS_CHANGED")
+    _assert_fresh_staging_clients()
+
+    # The current Container Apps Startup probe allows roughly 300 seconds.
+    # Bound the whole qualification below that, not only individual providers.
+    try:
+        evidence = await asyncio.wait_for(candidate.check_dependencies(), timeout=240)
+    except TimeoutError:
+        raise RuntimePreflightError("AZURE_STAGING_QUALIFICATION_DEADLINE") from None
+    runtime = AzureStagingRuntimeScope(candidate.runtime_settings_digest())
+    if not runtime.permits_current_configuration():
+        raise RuntimePreflightError("AZURE_STAGING_SETTINGS_CHANGED")
+    preflight = RuntimePreflightReport(
+        environment="staging", production_like=True,
+        migration_head=evidence.migration_head, checks=evidence.observed_checks,
+    )
+    try:
+        with bind_azure_staging_scope(runtime):
+            async with _running_lifespan(application, azure_preflight=preflight):
+                application.state.azure_runtime_scope = runtime
+                try:
+                    yield
+                finally:
+                    application.state.azure_runtime_scope = None
+    finally:
+        runtime.close()
+        application.state.runtime_preflight_report = None
+
+
+@asynccontextmanager
+async def _running_lifespan(
+    application: FastAPI, *, azure_preflight: RuntimePreflightReport | None = None,
+):
+    """Resolve normal application providers before traffic and supervise workers."""
+
+    if azure_preflight is None:
+        get_supabase_config()
     get_redis_config()
     get_handshake_config()
     get_database_config()
@@ -284,7 +348,20 @@ async def lifespan(application: FastAPI):
     get_encryption_provider()
     trusted_proxy_networks()
 
-    preflight = await run_production_startup_preflight()
+    if azure_preflight is None:
+        preflight = await run_production_startup_preflight()
+    else:
+        from app.ai.extractor import get_medical_document_extractor
+
+        if (
+            not has_qualified_azure_staging_scope()
+            or extraction_config.provider != "azure_document_intelligence"
+            or storage_config.provider != "azure_blob"
+        ):
+            raise RuntimePreflightError("AZURE_STAGING_RUNTIME_PROVIDER_MISMATCH")
+        get_document_storage()
+        get_medical_document_extractor(extraction_config)
+        preflight = azure_preflight
     application.state.runtime_preflight_report = preflight
 
     provider_worker_factory = None
@@ -397,6 +474,7 @@ async def lifespan(application: FastAPI):
 
 app = FastAPI(title="Nexa Care API", version="0.2.1", lifespan=lifespan)
 
+app.add_middleware(AzureStagingRequestScopeMiddleware)
 app.add_middleware(ContentSizeLimitMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(CookieCsrfMiddleware)
@@ -698,7 +776,7 @@ async def operations_health(request: Request):
     """Protected detailed health for operators; still contains no secret values."""
 
     _operations_access(request)
-    payload = await _readiness_snapshot(detailed=True, include_aws=True)
+    payload = await _readiness_snapshot(detailed=True, include_aws=not has_qualified_azure_staging_scope())
     return JSONResponse(
         status_code=(200 if payload["status"] == "ok" else 503), content=payload
     )

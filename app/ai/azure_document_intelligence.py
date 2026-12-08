@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from importlib import import_module
 from io import BytesIO
 from typing import Any
+from uuid import UUID
 
 from PIL import Image
 from pypdf import PdfReader
@@ -55,7 +56,8 @@ _LABELS = {
 _IDENTITY = frozenset({"patient_name", "phone", "aadhaar_abha_id"})
 
 
-def _single_page(data: bytes, mime: str) -> None:
+def validate_azure_layout_input(data: bytes, mime: str) -> None:
+    """Validate the bounded local input before an Azure Layout request."""
     if not data or len(data) > _MAX_BYTES:
         raise InvalidDocumentError("Azure demo accepts documents up to 2 MiB")
     try:
@@ -194,6 +196,122 @@ def _parse(result: Any) -> ExtractedMedicalDocument:
     )
 
 
+def _analyze_azure_layout(
+    *, endpoint: str, identity_id: str, data: bytes, timeout_seconds: float,
+) -> Any:
+    """Use the same byte-only managed-identity SDK path for extraction and canary."""
+    try:
+        identity = import_module("azure.identity").ManagedIdentityCredential
+        client_type = import_module("azure.ai.documentintelligence").DocumentIntelligenceClient
+        request = import_module("azure.ai.documentintelligence.models").AnalyzeDocumentRequest
+        with identity(client_id=identity_id) as credential:
+            with client_type(
+                endpoint=endpoint, credential=credential,
+                api_version=_API, logging_enable=False, retry_total=0,
+                connection_timeout=10, read_timeout=min(30, timeout_seconds),
+            ) as client:
+                poller = client.begin_analyze_document(
+                    _MODEL, body=request(bytes_source=data),
+                    features=["keyValuePairs"], string_index_type="unicodeCodePoint",
+                    logging_enable=False,
+                )
+                response = poller.result(timeout=timeout_seconds)
+                if poller.done() is not True or str(poller.status()).casefold() != "succeeded":
+                    raise ProviderResponseError("Azure analysis is not complete and successful")
+                if response is None:
+                    raise ProviderResponseError("Azure analysis returned no result")
+                return response
+    except Exception:  # noqa: BLE001
+        raise ProviderResponseError("Azure extraction unavailable or incomplete") from None
+
+
+_CANARY_LABEL = "Heart Rate"
+_CANARY_VALUE = "72 bpm"
+_CANARY_TITLE = "NEXA OCR CANARY 4619"
+_CANARY_SHA256 = "6c02dd3d969cdf66bb5f6147f39cad11bd6beeec384ec0878d3e1315e8bb7475"
+
+
+def _azure_layout_canary_pdf() -> bytes:
+    # Deterministic one-page PDF: no arbitrary input, identity fields, or metadata.
+    stream = (
+        f"BT /F1 24 Tf 50 720 Td ({_CANARY_TITLE}) Tj ET\n"
+        f"BT /F1 18 Tf 50 645 Td ({_CANARY_LABEL}:) Tj ET\n"
+        f"BT /F1 18 Tf 200 645 Td ({_CANARY_VALUE}) Tj ET\n"
+    ).encode("ascii")
+    objects = (
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"endstream",
+    )
+    buffer = BytesIO()
+    buffer.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for number, entry in enumerate(objects, 1):
+        offsets.append(buffer.tell())
+        buffer.write(f"{number} 0 obj\n".encode("ascii") + entry + b"\nendobj\n")
+    xref = buffer.tell()
+    size = len(objects) + 1
+    buffer.write(f"xref\n0 {size}\n0000000000 65535 f \n".encode("ascii"))
+    for offset in offsets:
+        buffer.write(f"{offset:010d} 00000 n \n".encode("ascii"))
+    buffer.write(f"trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode("ascii"))
+    return buffer.getvalue()
+
+
+def checked_azure_layout_canary_identity(endpoint: str, identity_id: str, timeout_seconds: float) -> str:
+    """Refuse non-Nexa endpoints, missing identities and invalid polling limits."""
+    if (
+        not re.fullmatch(r"https://nexa-demo-[a-z0-9-]+\.cognitiveservices\.azure\.com", endpoint)
+        or len(endpoint) > 128
+        or not math.isfinite(timeout_seconds)
+        or not 0 < timeout_seconds <= 120
+    ):
+        raise ProviderResponseError("Dedicated Azure synthetic Layout target required")
+    try:
+        identity = UUID(identity_id)
+        if identity.int == 0 or str(identity) != identity_id.lower():
+            raise ValueError
+    except (AttributeError, TypeError, ValueError):
+        raise ProviderResponseError("Explicit Azure Layout managed identity required") from None
+    return str(identity)
+
+
+async def check_azure_layout_staging_canary(
+    *, endpoint: str, identity_id: str, timeout_seconds: float,
+) -> None:
+    """Use a fixed synthetic form; never accept arbitrary document bytes or URLs."""
+    identity = checked_azure_layout_canary_identity(endpoint, identity_id, timeout_seconds)
+    fixture = _azure_layout_canary_pdf()
+    if hashlib.sha256(fixture).hexdigest() != _CANARY_SHA256:
+        raise ProviderResponseError("Azure synthetic Layout fixture integrity unverified")
+    validate_azure_layout_input(fixture, "application/pdf")
+
+    try:
+        response = await asyncio.wait_for(
+            asyncio.to_thread(
+                _analyze_azure_layout, endpoint=endpoint, identity_id=identity,
+                data=fixture, timeout_seconds=timeout_seconds,
+            ),
+            timeout=timeout_seconds + 5,
+        )
+    except TimeoutError:
+        raise ProviderResponseError("Azure extraction did not complete within deadline") from None
+    document = _parse(response)
+    markers = {" ".join(line.casefold().split()) for line in response.content.splitlines()}
+    fields = document.field_evidence
+    if (
+        _CANARY_TITLE.casefold() not in markers
+        or document.patient_name or document.phone or document.aadhaar_abha_id
+        or len(fields) != 1 or fields[0].canonical_field_name != "heart_rate"
+        or " ".join(fields[0].raw_value.casefold().split()) != _CANARY_VALUE.casefold()
+        or fields[0].page_number != 0 or fields[0].bounding_box is None
+    ):
+        raise ProviderResponseError("Azure synthetic Layout fixture evidence mismatch")
+
+
 class AzureDocumentIntelligenceProvider(ExtractionProvider):
     @property
     def adapter_identity(self) -> str:
@@ -213,30 +331,16 @@ class AzureDocumentIntelligenceProvider(ExtractionProvider):
         self.config = config
 
     def _analyze(self, data: bytes) -> Any:
-        try:
-            identity = import_module("azure.identity").ManagedIdentityCredential
-            client_type = import_module("azure.ai.documentintelligence").DocumentIntelligenceClient
-            request = import_module("azure.ai.documentintelligence.models").AnalyzeDocumentRequest
-            with identity(client_id=self.config.azure_identity_client_id) as credential:
-                with client_type(
-                    endpoint=self.config.azure_endpoint, credential=credential,
-                    api_version=_API, logging_enable=False, retry_total=0,
-                    connection_timeout=10, read_timeout=min(30, self.config.timeout_seconds),
-                ) as client:
-                    poller = client.begin_analyze_document(
-                        _MODEL, body=request(bytes_source=data),
-                        features=["keyValuePairs"], string_index_type="unicodeCodePoint",
-                        logging_enable=False,
-                    )
-                    return poller.result(timeout=self.config.timeout_seconds)
-        except Exception:  # noqa: BLE001
-            raise ProviderResponseError("Azure extraction unavailable or incomplete") from None
+        return _analyze_azure_layout(
+            endpoint=self.config.azure_endpoint, identity_id=self.config.azure_identity_client_id,
+            data=data, timeout_seconds=self.config.timeout_seconds,
+        )
 
     async def extract_bytes(
         self, document_bytes: bytes, *, mime_type: str, request_id: str
     ) -> ExtractionProviderResult:
         del request_id
-        _single_page(document_bytes, mime_type)
+        validate_azure_layout_input(document_bytes, mime_type)
         try:
             response = await asyncio.wait_for(
                 asyncio.to_thread(self._analyze, document_bytes),

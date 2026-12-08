@@ -1,5 +1,7 @@
 # Azure migration foundation — developer-only first slice
 
+For the new Azure-only application candidate, see the [AWS cutover and retirement gates](../deployment/AZURE_STAGING_AWS_CUTOVER.md). The foundation is not the full application and does not qualify removal of the legacy release lane.
+
 Status: draft / synthetic development only / not deployed. Do not provision or
 transfer existing data based on this change.
 
@@ -137,6 +139,36 @@ This is actual SDK call integration, **not live vault qualification**.
 No vault/key creation or deletion is implemented. The default deployment plan
 remains on local envelope encryption until the candidate is qualified.
 See https://learn.microsoft.com/en-us/python/api/overview/azure/keyvault-keys-readme .
+
+### Evidence boundary for patient erasure
+
+- **Wrapping evidence:** On the pinned source, the shared RSA key wraps
+  individual AES DEKs and checks their patient, DEK version, and wrapping key
+  binding. A synthetic wrap/unwrap test can demonstrate that binding for the
+  tested path. A registry/tombstone denial can demonstrate blocked access
+  through the application. Neither proves the DEK is unrecoverable, and
+  offline SDK doubles do not prove live Key Vault behavior.
+- **Patient-specific erasure evidence:** A separately authorized synthetic
+  exercise must identify every in-scope DEK version and recoverable copy or
+  key path, including replicas, snapshots, backups, and recovery mechanisms.
+  Verify restore or unwrap paths for the target and confirm a different
+  synthetic patient's data remains available. Do not disable or delete the
+  shared key as a per-patient test. Record the outcome per path:
+  - **Access blocked:** Use only for the exact application path where a test
+    verified denial. A denial there does not establish a restore outcome.
+  - **Unverified:** A relevant path was not tested. Do not count it as blocked.
+  - **Recoverable:** A separately authorized synthetic restore recovered the
+    target's data, even if the application had denied access.
+  Do not report **key destroyed** while any relevant path is unverified or
+  recoverable.
+- Record only a linked synthetic test reference, tested source revision,
+  scope, result, and independent reviewer. Do not include patient identifiers,
+  key values, or live vault identifiers. This checklist does not authorize any
+  destructive test, deployment, or compliance claim.
+
+Source anchors: [Key Vault wrapping and delegated access block](../../app/services/azure_key_vault_envelope.py),
+[application tombstone states](../../app/security/erasure_registry.py), and
+[security invariants for erasure and key isolation](../governance/SECURITY_NON_REGRESSION.md).
 
 ## Azure Document Intelligence candidate
 

@@ -75,6 +75,11 @@ from app.core.config import (
 from app.core.rate_limiter import atomic_fixed_window
 from app.core.client_ip import resolve_client_ip
 from app.core.supabase import get_supabase_client
+from app.core.azure_staging_phone_auth import (
+    azure_only_selected,
+    send_existing_user_otp,
+    verify_existing_user_otp,
+)
 from app.security.staging_otp_guard import enforce_staging_otp_allowlist
 from app.services.patient_auth_service import (
     issue_device_enrollment_token,
@@ -259,10 +264,13 @@ async def patient_otp_send(
     phone = _normalized_phone_or_422(payload.phone)
     await _enforce_otp_limits(request, phone)
     try:
-        await run_in_threadpool(
-            get_supabase_client().auth.sign_in_with_otp,
-            {"phone": phone, "options": {"should_create_user": False}},
-        )
+        if azure_only_selected():
+            await run_in_threadpool(send_existing_user_otp, phone)
+        else:
+            await run_in_threadpool(
+                get_supabase_client().auth.sign_in_with_otp,
+                {"phone": phone, "options": {"should_create_user": False}},
+            )
     except Exception as exc:
         # Preserve account non-enumeration. Supabase returns an error for an
         # unknown phone when user creation is disabled; callers receive the
@@ -286,10 +294,21 @@ async def patient_otp_verify(
     phone = _normalized_phone_or_422(payload.phone)
     await _enforce_otp_limits(request, phone)
     try:
-        result = await run_in_threadpool(
-            get_supabase_client().auth.verify_otp,
-            {"phone": phone, "token": payload.otp, "type": "sms"},
-        )
+        if azure_only_selected():
+            verified = await run_in_threadpool(verify_existing_user_otp, phone, payload.otp)
+            verified_phone = verified.phone
+            supabase_user_id = verified.subject
+            provider_identity_verified = True
+        else:
+            result = await run_in_threadpool(
+                get_supabase_client().auth.verify_otp,
+                {"phone": phone, "token": payload.otp, "type": "sms"},
+            )
+            user = getattr(result, "user", None)
+            session = getattr(result, "session", None)
+            provider_identity_verified = bool(user and getattr(session, "access_token", None))
+            verified_phone = getattr(user, "phone", None)
+            supabase_user_id = getattr(user, "id", None)
     except Exception as exc:
         code = getattr(exc, "status", None) or getattr(exc, "status_code", None)
         if code in {400, 401, 403}:
@@ -300,17 +319,7 @@ async def patient_otp_verify(
             status_code=503, detail="SMS verification service is unavailable."
         ) from None
 
-    user = getattr(result, "user", None)
-    verified_phone = getattr(user, "phone", None)
-    supabase_user_id = getattr(user, "id", None)
-    session = getattr(result, "session", None)
-    supabase_access_token = getattr(session, "access_token", None)
-    if (
-        not user
-        or not verified_phone
-        or not supabase_user_id
-        or not supabase_access_token
-    ):
+    if not provider_identity_verified or not verified_phone or not supabase_user_id:
         raise HTTPException(status_code=401, detail="Invalid or expired OTP.")
     try:
         authoritative_phone = normalize_indian_phone(str(verified_phone))

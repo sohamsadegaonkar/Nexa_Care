@@ -22,20 +22,43 @@ param testerIpv4Addresses string[]
 @maxLength(12)
 param proxyIpv4Addresses string[]
 
-@description('Approved synthetic-only Supabase Auth HTTPS origin.')
-param supabaseOrigin string
+@sealed()
+type azureProviderInputs = {
+  @minLength(3)
+  @maxLength(24)
+  blobAccount: string
+  @minLength(3)
+  @maxLength(63)
+  blobContainer: string
+  @minLength(1)
+  wrappingKeyVersionUrl: string
+  @minLength(1)
+  documentIntelligenceEndpoint: string
+  @minLength(1)
+  catalogKeyVersionUrl: string
+  @minLength(1)
+  catalogVerifierIdentityName: string
+  @minLength(36)
+  @maxLength(36)
+  catalogReleaseId: string
+  @minLength(64)
+  @maxLength(64)
+  catalogManifestSha256: string
+}
 
-@description('Dedicated AWS sandbox role with a qualified staging OIDC trust.')
-param awsRoleArn string
+@description('Azure-only synthetic provider bindings. Runtime validates URLs, identity separation and catalog pins; compilation does not qualify them.')
+param azureOnlyConfig azureProviderInputs
 
-@description('Entra resource application ID URI for the AWS federation audience.')
-param awsTokenResource string
+@description('Azure-only: approved Supabase project reference for existing synthetic phone Auth accounts. Not a URL.')
+@minLength(20)
+@maxLength(20)
+param stagingAuthProjectRef string
 
-@description('Synthetic-only S3 bucket in ap-south-1.')
-param documentBucket string
-param documentKmsKeyArn string
-param patientKmsKeyArn string
-param catalogSigningKeyArn string
+@secure()
+@description('Azure-only: Auth publishable key (sb_publishable_ prefix), never a service-role or secret key.')
+@minLength(35)
+@maxLength(175)
+param stagingAuthPublishableKey string
 
 @description('Approved patient-facing policy copies and digests for the staging identity flow.')
 param patientLegalConfig {
@@ -50,6 +73,8 @@ param patientLegalConfig {
 @description('Confirmed 32-character version IDs by secret name. Supply identifiers only.')
 param secretVersions object
 
+var attachStagingPhoneAuth = startsWith(stagingAuthPublishableKey, 'sb_publishable_') && length(stagingAuthPublishableKey) >= 35 && length(stagingAuthPublishableKey) <= 175
+var stagingPhoneAuthSecretName = 'staging-phone-auth-publishable-key'
 var location = 'malaysiawest'
 var suffix = uniqueString(resourceGroup().id)
 var prefix = 'nexa-stg-${suffix}'
@@ -99,10 +124,15 @@ resource workloadIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023
   name: '${prefix}-api-workload'
 }
 
-var apiSecrets = {
+// This pre-provisioned verifier must be scoped to its pinned catalog key outside
+// this template. Do not attach the publisher or grant signing authority here.
+resource catalogVerifierIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
+  name: azureOnlyConfig.catalogVerifierIdentityName
+}
+
+var commonApiSecrets = {
   'db-runtime-url': 'DATABASE_URL'
   'redis-tls-url': 'UPSTASH_REDIS_URL'
-  'supabase-service-key': 'SUPABASE_KEY'
   'handshake-pepper': 'HANDSHAKE_PEPPER_SECRET'
   'mfa-encryption-key': 'MFA_ENCRYPTION_KEY'
   'pii-encryption-key': 'PII_ENCRYPTION_KEY'
@@ -115,7 +145,7 @@ var apiSecrets = {
   'document-encryption-key': 'DOCUMENT_STORAGE_ENCRYPTION_KEY'
   'staging-otp-phones': 'STAGING_OTP_PHONE_ALLOWLIST'
 }
-var secretNames = items(apiSecrets)
+var secretNames = items(commonApiSecrets)
 var secretReaderRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4633458b-17de-408a-b874-0445c86b69e6')
 var registryConfig = [{
   server: registry.properties.loginServer
@@ -137,7 +167,7 @@ resource apiSecretReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = 
   }
 }]
 
-var apiConfig = {
+var commonApiConfig = {
   ENVIRONMENT: 'staging'
   PORT: '8000'
   UVICORN_ACCESS_LOG: 'false'
@@ -145,43 +175,59 @@ var apiConfig = {
   DATABASE_ECHO_SQL: 'false'
   NEXA_AZURE_STAGING_POSTGRES_HOST: postgres.properties.fullyQualifiedDomainName
   NEXA_AZURE_STAGING_REDIS_HOST: redis.properties.hostName
-  SUPABASE_URL: supabaseOrigin
   TRUSTED_HOSTS: apiHost
   CORS_ALLOWED_ORIGINS: webOrigin
   FORWARDED_ALLOW_IPS: proxyNetworks
   TRUSTED_PROXY_NETWORKS: proxyNetworks
   PUSH_STATUS_TRANSPORT: 'poll'
   AUTO_COMMIT: 'false'
-  MAX_UPLOAD_BYTES: '10485760'
+  MAX_UPLOAD_BYTES: '2097152'
   PATIENT_SOURCE_MALWARE_SCANNER: 'clamd'
   PATIENT_SOURCE_CLAMD_HOST: '127.0.0.1'
   PATIENT_SOURCE_CLAMD_PORT: '3310'
   PATIENT_SOURCE_CLAMD_MAX_BYTES: '10485760'
-  AWS_REGION: 'ap-south-1'
-  AWS_DEFAULT_REGION: 'ap-south-1'
-  AWS_PROFILE: 'nexa-azure-staging'
-  AWS_CONFIG_FILE: '/app/deploy/azure/aws-staging-config'
-  AWS_EC2_METADATA_DISABLED: 'true'
-  NEXA_AZURE_AWS_ROLE_ARN: awsRoleArn
-  NEXA_AZURE_AWS_TOKEN_RESOURCE: awsTokenResource
-  NEXA_AZURE_AWS_IDENTITY_CLIENT_ID: workloadIdentity.properties.clientId
   PATIENT_TERMS_VERSION: patientLegalConfig.termsVersion
   PATIENT_TERMS_URL: patientLegalConfig.termsUrl
   PATIENT_TERMS_SHA256: patientLegalConfig.termsSha256
   PATIENT_PRIVACY_VERSION: patientLegalConfig.privacyVersion
   PATIENT_PRIVACY_URL: patientLegalConfig.privacyUrl
   PATIENT_PRIVACY_SHA256: patientLegalConfig.privacySha256
-  DOCUMENT_STORAGE_PROVIDER: 's3'
-  DOCUMENT_STORAGE_S3_BUCKET: documentBucket
-  DOCUMENT_STORAGE_S3_REGION: 'ap-south-1'
-  DOCUMENT_STORAGE_S3_KMS_KEY_ID: documentKmsKeyArn
-  ENCRYPTION_BACKEND: 'kms'
-  AWS_PATIENT_SPECIFIC_KMS_KEYS: 'false'
-  KMS_KEY_ID: patientKmsKeyArn
-  MEDICATION_CATALOG_SIGNING_KEY_ID: catalogSigningKeyArn
-  DOCUMENT_EXTRACTION_PROVIDER: 'aws_textract'
-  DOCUMENT_AI_AWS_REGION: 'ap-south-1'
 }
+
+var azureOnlyApiConfig = {
+  NEXA_AZURE_STAGING_PROFILE: 'azure-only'
+  DOCUMENT_STORAGE_PROVIDER: 'azure_blob'
+  DOCUMENT_STORAGE_AZURE_SYNTHETIC_ONLY: 'YES'
+  DOCUMENT_STORAGE_AZURE_ACCOUNT: azureOnlyConfig.blobAccount
+  DOCUMENT_STORAGE_AZURE_CONTAINER: azureOnlyConfig.blobContainer
+  DOCUMENT_STORAGE_AZURE_MANAGED_IDENTITY_CLIENT_ID: workloadIdentity.properties.clientId
+  ENCRYPTION_BACKEND: 'azure_key_vault'
+  AZURE_KMS_SYNTHETIC_ONLY: 'YES'
+  AZURE_DEK_KEY_ID: azureOnlyConfig.wrappingKeyVersionUrl
+  AZURE_KMS_MANAGED_IDENTITY_CLIENT_ID: workloadIdentity.properties.clientId
+  DOCUMENT_EXTRACTION_PROVIDER: 'azure_document_intelligence'
+  AZURE_DOCUMENT_AI_SYNTHETIC_ONLY: 'YES'
+  AZURE_DOCUMENT_AI_ENDPOINT: azureOnlyConfig.documentIntelligenceEndpoint
+  AZURE_DOCUMENT_AI_MANAGED_IDENTITY_CLIENT_ID: workloadIdentity.properties.clientId
+  MEDICATION_CATALOG_SIGNING_PROVIDER: 'azure_key_vault_catalog'
+  AZURE_MEDICATION_CATALOG_SIGNING_SYNTHETIC_ONLY: 'YES'
+  AZURE_MEDICATION_CATALOG_SIGNING_KEY_ID: azureOnlyConfig.catalogKeyVersionUrl
+  AZURE_CATALOG_VERIFY_IDENTITY_CLIENT_ID: catalogVerifierIdentity.properties.clientId
+  NEXA_AZURE_STAGING_CATALOG_RELEASE_ID: azureOnlyConfig.catalogReleaseId
+  NEXA_AZURE_STAGING_CATALOG_MANIFEST_SHA256: azureOnlyConfig.?catalogManifestSha256 ?? ''
+}
+
+var apiConfig = union(commonApiConfig, azureOnlyApiConfig)
+var apiIdentities = {
+  '${pullIdentity.id}': {}
+  '${secretsIdentity.id}': {}
+  '${workloadIdentity.id}': {}
+}
+var apiIdentitySettings = [
+  { identity: pullIdentity.id, lifecycle: 'None' }
+  { identity: secretsIdentity.id, lifecycle: 'None' }
+  { identity: workloadIdentity.id, lifecycle: 'Main' }
+]
 
 resource api 'Microsoft.App/containerApps@2025-07-01' = {
   name: apiName
@@ -189,28 +235,26 @@ resource api 'Microsoft.App/containerApps@2025-07-01' = {
   tags: tags
   identity: {
     type: 'UserAssigned'
-    userAssignedIdentities: {
-      '${pullIdentity.id}': {}
-      '${secretsIdentity.id}': {}
-      '${workloadIdentity.id}': {}
-    }
+    userAssignedIdentities: union(apiIdentities, {
+      '${catalogVerifierIdentity.id}': {}
+    })
   }
   properties: {
     environmentId: appEnvironment.id
     workloadProfileName: 'Consumption'
     configuration: {
       activeRevisionsMode: 'Single'
-      identitySettings: [
-        { identity: pullIdentity.id, lifecycle: 'None' }
-        { identity: secretsIdentity.id, lifecycle: 'None' }
-        { identity: workloadIdentity.id, lifecycle: 'Main' }
-      ]
+      identitySettings: concat(apiIdentitySettings, [
+        { identity: catalogVerifierIdentity.id, lifecycle: 'Main' }
+      ])
       registries: registryConfig
-      secrets: [for entry in secretNames: {
+      secrets: concat(map(secretNames, entry => {
         name: entry.key
         keyVaultUrl: '${vault.properties.vaultUri}secrets/${entry.key}/${secretVersions[entry.key]}'
         identity: secretsIdentity.id
-      }]
+      }), attachStagingPhoneAuth ? [
+        { name: stagingPhoneAuthSecretName, value: stagingAuthPublishableKey }
+      ] : [])
       ingress: {
         external: false
         targetPort: 8000
@@ -238,7 +282,10 @@ resource api 'Microsoft.App/containerApps@2025-07-01' = {
           }), map(secretNames, entry => {
             name: entry.value
             secretRef: entry.key
-          }))
+          }), attachStagingPhoneAuth ? [
+            { name: 'NEXA_STAGING_AUTH_PROJECT_REF', value: stagingAuthProjectRef }
+            { name: 'NEXA_STAGING_AUTH_PUBLISHABLE_KEY', secretRef: stagingPhoneAuthSecretName }
+          ] : [])
           probes: [
             {
               type: 'Startup'

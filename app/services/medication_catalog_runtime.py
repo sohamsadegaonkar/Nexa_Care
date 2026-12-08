@@ -106,7 +106,7 @@ class MedicationCatalogRuntimeService:
             raise MedicationCatalogRuntimeError("CATALOG_UNAVAILABLE")
         release = active[0]
         try:
-            await self._verify_release(release)
+            await self.verify_active_release_artifact(release)
 
             entry = (
                 await self.db.execute(
@@ -161,7 +161,13 @@ class MedicationCatalogRuntimeService:
             identity_strength_descriptor=entry.identity_strength_descriptor,
         )
 
-    async def _verify_release(self, release: MedicationCatalogRelease) -> None:
+    async def verify_active_release_artifact(self, release: MedicationCatalogRelease) -> None:
+        """Verify the exact stored projection and signature, without changing catalog state.
+
+        Selecting the one active release and enforcing medication-level policy
+        remain the caller's responsibility. Artifact verification grants no
+        medication authority by itself.
+        """
         if (
             release.status != MedicationCatalogReleaseStatus.ACTIVE.value
             or release.policy_version != MEDICATION_CATALOG_POLICY_VERSION

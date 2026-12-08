@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.core.database import get_db_session
+from app.core.supabase import get_supabase_client as real_get_supabase_client
 from app.core.rate_limiter import OtpRateLimitBackendUnavailable, OtpRateLimitExceeded
 from app.main import app
 from app.services.patient_auth_service import (
@@ -450,3 +451,131 @@ def test_otp_paths_are_in_openapi_and_provider_mfa_remains_registered() -> None:
     assert "/api/v2/auth/patient/logout-all" in paths
     assert "/api/v2/auth/login" in paths
     assert "/api/v2/auth/mfa/verify" in paths
+
+
+def test_azure_staging_signin_honors_allowlist_and_never_calls_legacy_client(monkeypatch):
+    monkeypatch.delenv("ENV", raising=False)
+    monkeypatch.setenv("ENVIRONMENT", "staging")
+    monkeypatch.setenv("NEXA_AZURE_STAGING_PROFILE", "azure-only")
+    monkeypatch.setenv("STAGING_OTP_PHONE_ALLOWLIST", "+918000000001")
+    with (
+        _allow_rate_limits(),
+        patch("app.api.v2.auth_routes.send_existing_user_otp") as send,
+        patch("app.api.v2.auth_routes.get_supabase_client", side_effect=AssertionError("legacy")),
+    ):
+        blocked = client.post("/api/v2/auth/otp/send", json={"phone": "8000000002"})
+        assert blocked.status_code == 403
+        send.assert_not_called()
+        allowed = client.post("/api/v2/auth/otp/send", json={"phone": "8000000001"})
+        assert allowed.status_code == 200
+        send.assert_called_once_with("+918000000001")
+
+
+def test_azure_staging_verified_but_unlinked_subject_cannot_get_nexa_session(monkeypatch):
+    from app.core.azure_staging_phone_auth import VerifiedPhone
+
+    monkeypatch.delenv("ENV", raising=False)
+    monkeypatch.setenv("ENVIRONMENT", "staging")
+    monkeypatch.setenv("NEXA_AZURE_STAGING_PROFILE", "azure-only")
+    monkeypatch.setenv("STAGING_OTP_PHONE_ALLOWLIST", "+918000000001")
+    db = AsyncMock()
+    db.scalar.return_value = None
+    subject = "84d9ce07-2b13-42ac-a315-5609549e4111"
+    app.dependency_overrides[get_db_session] = lambda: db
+    try:
+        with (
+            _allow_rate_limits(),
+            patch("app.api.v2.auth_routes.verify_existing_user_otp",
+                  return_value=VerifiedPhone("+918000000001", subject)),
+            patch("app.api.v2.auth_routes.get_supabase_client", side_effect=AssertionError("legacy")),
+            patch("app.api.v2.auth_routes.issue_patient_access_session", new_callable=AsyncMock) as issue,
+        ):
+            denied = client.post("/api/v2/auth/otp/verify", json={"phone": "8000000001", "otp": "123456"})
+            assert denied.status_code == 403
+            issue.assert_not_awaited()
+        db.scalar.assert_awaited_once()
+        check = db.scalar.call_args.args[0]
+        assert subject in check.compile().params.values()
+        assert "revoked_at IS NULL" in str(check)
+    finally:
+        app.dependency_overrides.pop(get_db_session, None)
+
+
+def test_azure_staging_legacy_client_is_denied_even_if_already_cached(monkeypatch):
+    from app.core import supabase
+
+    monkeypatch.setenv("NEXA_AZURE_STAGING_PROFILE", "hybrid")
+    legacy = MagicMock()
+    with (
+        patch.object(supabase, "get_supabase_config", return_value=SimpleNamespace(url="unused", key="unused")),
+        patch.object(supabase, "create_client", return_value=legacy) as create,
+    ):
+        supabase._get_legacy_supabase_client.cache_clear()
+        try:
+            assert real_get_supabase_client() is legacy
+            monkeypatch.setenv("NEXA_AZURE_STAGING_PROFILE", "azure-only")
+            with pytest.raises(RuntimeError, match="^AZURE_STAGING_LEGACY_SUPABASE_DISABLED$"):
+                real_get_supabase_client()
+            create.assert_called_once()
+        finally:
+            supabase._get_legacy_supabase_client.cache_clear()
+
+
+def test_azure_staging_linked_subject_receives_nexa_session(monkeypatch):
+    import json
+    from app.core import azure_staging_phone_auth
+
+    monkeypatch.delenv("ENV", raising=False)
+    monkeypatch.setenv("ENVIRONMENT", "staging")
+    monkeypatch.setenv("NEXA_AZURE_STAGING_PROFILE", "azure-only")
+    monkeypatch.setenv("STAGING_OTP_PHONE_ALLOWLIST", "+918000000001")
+    monkeypatch.setenv("NEXA_STAGING_AUTH_PROJECT_REF", "a" * 20)
+    monkeypatch.setenv("NEXA_STAGING_AUTH_PUBLISHABLE_KEY", "sb_publishable_" + "b" * 20)
+    monkeypatch.setenv("PATIENT_JWT_SECRET", JWT_SECRET)
+    subject = "84d9ce07-2b13-42ac-a315-5609549e4111"
+    patient = SimpleNamespace(patient_uuid=UUID("123e4567-e89b-12d3-a456-426614174001"))
+    db = AsyncMock()
+    db.scalar.side_effect = [SimpleNamespace(patient_id=patient.patient_uuid, revoked_at=None), patient]
+    token, expires = issue_patient_access_token(
+        str(patient.patient_uuid), subject, session_id=SESSION_A, session_epoch=0,
+    )
+    issue_session = AsyncMock(return_value=(token, expires, SESSION_A))
+    transport = MagicMock()
+    transport.getresponse.return_value = SimpleNamespace(
+        status=200,
+        read=lambda _: json.dumps({
+            "access_token": "provider-only-token",
+            "user": {"id": subject, "phone": "+918000000001"},
+        }).encode(),
+    )
+    app.dependency_overrides[get_db_session] = lambda: db
+    try:
+        with (
+            _allow_rate_limits(),
+            patch.object(azure_staging_phone_auth, "HTTPSConnection", return_value=transport) as connect,
+            patch("app.api.v2.auth_routes.get_supabase_client", side_effect=AssertionError("legacy")),
+            patch("app.api.v2.auth_routes.issue_patient_access_session", new=issue_session),
+            patch("app.api.v2.auth_routes.issue_device_enrollment_token",
+                  new=AsyncMock(return_value="synthetic-enrollment")),
+            patch("app.services.patient_device_recovery_transactions.patient_has_device_history",
+                  new=AsyncMock(return_value=False)),
+        ):
+            sent = client.post("/api/v2/auth/otp/send", json={"phone": "8000000001"})
+            verified = client.post("/api/v2/auth/otp/verify", json={"phone": "8000000001", "otp": "123456"})
+            assert sent.status_code == verified.status_code == 200
+            assert connect.call_count == 2
+            assert all(call.args == ("a" * 20 + ".supabase.co",) for call in connect.call_args_list)
+            requests = transport.request.call_args_list
+            assert [call.args for call in requests] == [("POST", "/auth/v1/otp"), ("POST", "/auth/v1/verify")]
+            assert json.loads(requests[0].kwargs["body"])["create_user"] is False
+            assert transport.close.call_count == 2
+    finally:
+        app.dependency_overrides.pop(get_db_session, None)
+    body = verified.json()
+    assert "provider-only-token" not in verified.text
+    assert body["device_authority_state"] == "bootstrap_enrollment"
+    assert body["device_enrollment_token"] == "synthetic-enrollment"
+    claims = decode_patient_access_token(body["access_token"])
+    assert claims is not None and claims["sid"] == SESSION_A
+    assert claims["patient_id"] == str(patient.patient_uuid)
+    issue_session.assert_awaited_once_with(str(patient.patient_uuid), subject)

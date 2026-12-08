@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.azure_document_intelligence import AzureDocumentIntelligenceProvider
 from app.ai.extractor import (
     AwsTextractExtractionProvider,
     DemoExtractionProvider,
@@ -76,6 +77,7 @@ _ALLOWED_START_STATES = frozenset({"UPLOADED", "FAILED_RETRYABLE"})
 _EXPECTED_PROVIDER_TYPES: dict[str, type[ExtractionProvider]] = {
     "demo": DemoExtractionProvider,
     "aws_textract": AwsTextractExtractionProvider,
+    "azure_document_intelligence": AzureDocumentIntelligenceProvider,
     "remote": RemoteExtractionProvider,
 }
 _EVIDENCE_NAMESPACE = uuid.UUID("d5fa4134-df29-49a5-a3e7-c7c8999d56b8")

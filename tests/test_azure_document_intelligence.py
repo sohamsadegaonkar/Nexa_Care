@@ -92,3 +92,26 @@ def test_production_opt_in_and_wrong_endpoint_denied(configured, monkeypatch):
     monkeypatch.delenv("AZURE_DOCUMENT_AI_SYNTHETIC_ONLY")
     with pytest.raises(ConfigError, match="synthetic-only"):
         get_document_extraction_config()
+
+
+
+@pytest.mark.asyncio
+async def test_patient_import_accepts_only_bound_azure_provider_result(configured, monkeypatch):
+    from dataclasses import replace
+    from app.services.patient_external_record_extraction import (
+        _reviewable_field_evidence,
+        _validated_provider_result,
+    )
+
+    provider = get_medical_document_extractor(configured)
+    monkeypatch.setattr(provider, "_analyze", lambda _: _result())
+    result = await provider.extract_bytes(_pdf(), mime_type="application/pdf", request_id="fixture")
+    accepted = _validated_provider_result(
+        configured_provider=configured.provider, extractor=provider, result=result,
+    )
+    assert [item.canonical_field_name for item in _reviewable_field_evidence(accepted)] == ["hba1c"]
+    with pytest.raises(ProviderResponseError):
+        _validated_provider_result(
+            configured_provider=configured.provider, extractor=provider,
+            result=replace(result, provider_adapter="aws_textract"),
+        )

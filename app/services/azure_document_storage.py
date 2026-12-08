@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 from importlib import import_module
 import os
 import re
@@ -17,7 +18,10 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from app.core.config import ConfigError, DocumentStorageConfig
+from app.core.azure_staging_runtime_scope import allows_azure_provider_environment
+from app.core.config import (
+    ConfigError, DocumentStorageConfig, get_document_storage_config,
+)
 from app.services.document_storage import (
     DocumentStorage,
     DocumentStorageError,
@@ -32,14 +36,145 @@ _MAX_PLAINTEXT = 20 * 1024 * 1024
 _MAX_CIPHERTEXT = _MAX_PLAINTEXT + 12 + 16
 
 
+def _encrypt_blob(key: bytes, data: bytes, aad: bytes) -> bytes:
+    nonce = os.urandom(12)
+    return nonce + AESGCM(key).encrypt(nonce, data, aad)
+
+
+def _decrypt_blob(key: bytes, encrypted: bytes, aad: bytes) -> bytes:
+    try:
+        return AESGCM(key).decrypt(encrypted[:12], encrypted[12:], aad)
+    except Exception:
+        raise DocumentStorageError("Stored document authentication failed") from None
+
+
+class _AzureDocumentBlobTransport:
+    """Canonical single-purpose managed-identity I/O for document storage."""
+
+    def __init__(self, account: str, container: str, client_id: str | None) -> None:
+        self.account = account
+        self.container = container
+        self.client_id = client_id
+        try:
+            self._identity_type = import_module("azure.identity").ManagedIdentityCredential
+            self._container_type = import_module("azure.storage.blob").ContainerClient
+            self.not_found = import_module("azure.core.exceptions").ResourceNotFoundError
+        except (ImportError, AttributeError) as exc:
+            raise ConfigError("Install the optional Azure document-storage dependencies") from exc
+
+    def with_blob(self, name: str, operation: Callable[[Any], Any], *, canary: bool = False) -> Any:
+        kwargs = {"client_id": self.client_id} if self.client_id else {}
+        canary_options = (
+            {"connection_timeout": 3, "read_timeout": 5, "retry_total": 0}
+            if canary else {}
+        )
+        # No ambient CLI/shared key/SAS fallback, and no container creation.
+        try:
+            with self._identity_type(**kwargs, **canary_options) as credential:
+                with self._container_type(
+                    account_url=f"https://{self.account}.blob.core.windows.net",
+                    container_name=self.container,
+                    credential=credential,
+                    logging_enable=False,
+                    **canary_options,
+                ) as container:
+                    properties = container.get_container_properties(logging_enable=False)
+                    if properties.public_access is not None:
+                        raise DocumentStorageError("Azure document container is not private")
+                    with container.get_blob_client(name) as blob:
+                        return operation(blob)
+        except DocumentStorageError:
+            raise
+        except Exception:
+            # Provider SDK exceptions may include request paths and credentials.
+            raise DocumentStorageError("Azure document storage operation failed") from None
+
+
+def check_document_blob_canary_target(account: str, container: str, client_id: str) -> str:
+    """Validate an exact dedicated canary target and return its canonical identity."""
+    if not re.fullmatch(r"nexademo[a-z0-9]{1,16}", account) or container != "nexa-demo-documents":
+        raise DocumentStorageError("Dedicated Nexa synthetic document Blob target required")
+    try:
+        identity = uuid.UUID(client_id)
+        if identity.int == 0 or str(identity) != client_id.lower():
+            raise ValueError
+    except (TypeError, ValueError, AttributeError):
+        raise DocumentStorageError("Explicit Azure document Blob managed identity required") from None
+    return str(identity)
+
+
+async def check_azure_document_blob_canary(
+    *, account: str, container: str, client_id: str, encryption_key: str,
+) -> None:
+    """Exercise the real document SDK and encryption without clinical data or refs.
+
+    This low-level operation is only for an explicitly authorized, isolated
+    synthetic canary. It does not construct or activate the patient adapter.
+    Verify current absence after conditional cleanup, not irreversible deletion.
+    """
+    identity = check_document_blob_canary_target(account, container, client_id)
+    key = _key_bytes(encryption_key)
+    transport = _AzureDocumentBlobTransport(account, container, identity)
+    name = f"_nexa-staging-canary/{uuid.uuid4().hex}.bin"
+    aad = f"nexa-azure-document-canary-v1\0{account}\0{container}\0{name}".encode("ascii")
+
+    def exercise(blob: Any) -> None:
+        condition = import_module("azure.core").MatchConditions.IfNotModified
+        challenge = os.urandom(64)
+        encrypted = _encrypt_blob(key, challenge, aad)
+        try:
+            result = blob.upload_blob(encrypted, overwrite=False, logging_enable=False)
+        except Exception:
+            # The server may have accepted the upload before a transport error.
+            # Never delete anything unless the upload returned its exact ETag.
+            raise DocumentStorageError("Azure Blob canary write unverified; no cleanup attempted") from None
+        etag = result.get("etag") if result is not None and hasattr(result, "get") else None
+        if not isinstance(etag, str) or re.fullmatch(r'"[A-Za-z0-9._:-]{1,96}"', etag) is None:
+            raise DocumentStorageError("Azure Blob canary write ETag unverified; no cleanup attempted")
+
+        try:
+            downloaded = blob.download_blob(
+                offset=0, length=len(encrypted) + 1, etag=etag, match_condition=condition, logging_enable=False
+            ).readall()
+            if type(downloaded) is not bytes or not hmac.compare_digest(downloaded, encrypted):
+                raise DocumentStorageError("Azure Blob canary ciphertext mismatch")
+            if not hmac.compare_digest(_decrypt_blob(key, downloaded, aad), challenge):
+                raise DocumentStorageError("Azure Blob canary plaintext mismatch")
+        finally:
+            try:
+                try:
+                    blob.delete_blob(etag=etag, match_condition=condition, logging_enable=False)
+                except transport.not_found as exc:
+                    if exc.error_code != "BlobNotFound":
+                        raise
+                try:
+                    blob.get_blob_properties(logging_enable=False)
+                except transport.not_found as exc:
+                    if exc.error_code != "BlobNotFound":
+                        raise
+                else:
+                    raise DocumentStorageError("Azure Blob canary remains present")
+            except Exception:
+                raise DocumentStorageError("Azure Blob canary cleanup unverified") from None
+
+    await asyncio.to_thread(transport.with_blob, name, exercise, canary=True)
+
+
 class AzureEncryptedDocumentStorage(DocumentStorage):
     """Write-once encrypted blobs, authenticated using managed identity only."""
 
     def __init__(self, config: DocumentStorageConfig) -> None:
-        if config.provider != "azure_blob" or config.environment not in {
-            "local", "development", "test"
-        } or os.getenv("DOCUMENT_STORAGE_AZURE_SYNTHETIC_ONLY") != "YES":
-            raise ConfigError("Azure document storage requires isolated synthetic development")
+        if (
+            config.provider != "azure_blob"
+            or not allows_azure_provider_environment(config.environment)
+            or os.getenv("DOCUMENT_STORAGE_AZURE_SYNTHETIC_ONLY") != "YES"
+        ):
+            raise ConfigError("Azure document storage requires isolated synthetic development or qualified staging")
+        if (
+            config.environment == "staging"
+            or os.getenv("NEXA_AZURE_STAGING_PROFILE") == "azure-only"
+        ) and config != get_document_storage_config():
+            raise ConfigError("Azure storage configuration differs from the qualified binding")
         account = config.azure_account or ""
         container = config.azure_container or ""
         if not re.fullmatch(r"[a-z0-9]{3,24}", account):
@@ -55,12 +190,7 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
         if self.client_id:
             self._canonical_id(self.client_id)
         self._prefix = f"azure+encrypted://{account}/{container}/"
-        try:
-            self._identity_type = import_module("azure.identity").ManagedIdentityCredential
-            self._container_type = import_module("azure.storage.blob").ContainerClient
-            self._not_found = import_module("azure.core.exceptions").ResourceNotFoundError
-        except (ImportError, AttributeError) as exc:
-            raise ConfigError("Install the optional Azure document-storage dependencies") from exc
+        self._transport = _AzureDocumentBlobTransport(account, container, self.client_id)
 
     @staticmethod
     def _canonical_id(value: str) -> str:
@@ -99,27 +229,7 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
         return hashlib.sha256((self._prefix + object_key).encode("ascii")).hexdigest() + ".bin"
 
     def _with_blob(self, object_key: str, operation: Callable[[Any], Any]) -> Any:
-        kwargs = {"client_id": self.client_id} if self.client_id else {}
-        # Construct a single-purpose client per operation; no ambient CLI/shared
-        # key/SAS fallback, no container creation and no public source URL.
-        try:
-            with self._identity_type(**kwargs) as credential:
-                with self._container_type(
-                    account_url=f"https://{self.account}.blob.core.windows.net",
-                    container_name=self.container,
-                    credential=credential,
-                    logging_enable=False,
-                ) as container:
-                    properties = container.get_container_properties(logging_enable=False)
-                    if properties.public_access is not None:
-                        raise DocumentStorageError("Azure document container is not private")
-                    with container.get_blob_client(self._blob_name(object_key)) as blob:
-                        return operation(blob)
-        except DocumentStorageError:
-            raise
-        except Exception:
-            # Provider SDK exceptions may include request paths and credentials.
-            raise DocumentStorageError("Azure document storage operation failed") from None
+        return self._transport.with_blob(self._blob_name(object_key), operation)
 
     async def _put(
         self, data: bytes, *, patient_id: str, tenant_id: str | None, mime_type: str
@@ -127,10 +237,7 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
         if not data or len(data) > _MAX_PLAINTEXT:
             raise DocumentStorageError("Unsupported document size")
         key = self._owner_prefix(patient_id, tenant_id) + uuid.uuid4().hex + ".bin"
-        nonce = os.urandom(12)
-        encrypted = nonce + AESGCM(self.key).encrypt(
-            nonce, data, self._bound_aad(key, patient_id, tenant_id)
-        )
+        encrypted = _encrypt_blob(self.key, data, self._bound_aad(key, patient_id, tenant_id))
 
         def upload(blob: Any) -> None:
             blob.upload_blob(encrypted, overwrite=False, logging_enable=False)
@@ -163,17 +270,10 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
             raise DocumentStorageError("Stored document size is invalid")
         if expected_size is not None and len(encrypted) != expected_size + 28:
             raise DocumentStorageError("Stored document size mismatch")
-        try:
-            plaintext = AESGCM(self.key).decrypt(
-                encrypted[:12], encrypted[12:], self._bound_aad(key, patient_id, tenant_id)
-            )
-            if expected_size is not None and len(plaintext) != expected_size:
-                raise DocumentStorageError("Stored document size mismatch")
-            return plaintext
-        except DocumentStorageError:
-            raise
-        except Exception:
-            raise DocumentStorageError("Stored document authentication failed") from None
+        plaintext = _decrypt_blob(self.key, encrypted, self._bound_aad(key, patient_id, tenant_id))
+        if expected_size is not None and len(plaintext) != expected_size:
+            raise DocumentStorageError("Stored document size mismatch")
+        return plaintext
 
     async def _delete(
         self, storage_ref: str, *, patient_id: str, tenant_id: str | None
@@ -183,7 +283,7 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
         def delete(blob: Any) -> None:
             try:
                 blob.delete_blob(logging_enable=False)
-            except self._not_found as exc:
+            except self._transport.not_found as exc:
                 # A missing container/permission/transport error is not proof of
                 # successful deletion. Only an absent current blob is idempotent.
                 if exc.error_code != "BlobNotFound":

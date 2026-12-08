@@ -371,6 +371,76 @@ async def test_qualified_release_projection_tamper_fails_closed():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("release_status", "artifact_present"),
+    [
+        (MedicationCatalogReleaseStatus.ACTIVE.value, False),
+        (MedicationCatalogReleaseStatus.ACTIVE.value, True),
+        (MedicationCatalogReleaseStatus.QUALIFIED.value, False),
+        (MedicationCatalogReleaseStatus.QUALIFIED.value, True),
+    ],
+)
+async def test_ready_signer_does_not_verify_missing_or_invalid_artifact(
+    release_status, artifact_present,
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    provenance = parse_source_metadata(_source_payload())
+    release = _release(status=release_status)
+    entry = _entry(release)
+    evidence = _evidence(release, entry)
+    digest, first, _ = _bind_reviews(release, entry, evidence)
+    entry.v1_universal_allowed = True
+    entry.entry_integrity_digest = digest
+    release.qualified_by = first
+    release.qualified_at = NOW
+    manifest = build_release_manifest_bytes(release, [entry], {entry.id: evidence})
+    release.canonical_manifest = manifest.decode("utf-8")
+    release.integrity_digest = sha256_hex(manifest)
+    release.artifact_key_id = "synthetic-metadata-only"
+    release.signature_algorithm = CATALOG_SIGNATURE_ALGORITHM
+    invalid_signature = b"synthetic-invalid-signature"
+    release.artifact_signature = signature_to_text(invalid_signature) if artifact_present else None
+    signer = SimpleNamespace(
+        key_identifier=release.artifact_key_id,
+        signature_algorithm=CATALOG_SIGNATURE_ALGORITHM,
+        assert_ready=AsyncMock(return_value=None),
+        verify_release_signature=AsyncMock(return_value=False),
+        sign_release_digest=AsyncMock(side_effect=AssertionError("assessment must not sign")),
+    )
+
+    report = await assess_release_readiness(
+        release=release,
+        entries=[entry],
+        evidence_by_entry={entry.id: evidence},
+        latest_emergency_by_code={},
+        active_release_count=int(release_status == MedicationCatalogReleaseStatus.ACTIVE.value),
+        provenance=provenance,
+        package_digest_verified=True,
+        signing_provider=signer,
+    )
+
+    # Make the catalog artifact the only failing gate on the qualified path.
+    assert report.reviews_and_policy_ok and report.identity_package_binding_ok
+    assert report.active_uniqueness_ok and report.package_digest_verified
+    assert report.candidate_positive_count == 1
+    assert report.signer_ready is True
+    assert report.manifest_projection_ok is artifact_present
+    assert report.signature_verified is False
+    assert report.qualification_ready is False
+    assert report.activation_ready is False
+    signer.assert_ready.assert_awaited_once_with()
+    signer.sign_release_digest.assert_not_awaited()
+    if artifact_present:
+        signer.verify_release_signature.assert_awaited_once_with(
+            bytes.fromhex(release.integrity_digest), invalid_signature,
+        )
+    else:
+        signer.verify_release_signature.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_multiple_active_releases_block_readiness():
     provenance = parse_source_metadata(_source_payload())
     release = _release()

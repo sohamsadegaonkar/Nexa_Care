@@ -163,6 +163,22 @@ def validate_production_configuration(
     stricter provider/region requirements on top of these common invariants.
     """
 
+    return _validate_runtime_configuration(environment, use_aws_provider_contract=True)
+
+
+def validate_azure_staging_common_configuration(environment: Mapping[str, str]) -> list[str]:
+    """Static common security checks only; does not permit API startup."""
+    if (
+        environment.get("ENVIRONMENT") != "staging"
+        or environment.get("NEXA_AZURE_STAGING_PROFILE") != "azure-only"
+    ):
+        return ["AZURE_ONLY_STAGING_SCOPE_REQUIRED"]
+    return _validate_runtime_configuration(environment, use_aws_provider_contract=False)
+
+
+def _validate_runtime_configuration(
+    environment: Mapping[str, str], *, use_aws_provider_contract: bool
+) -> list[str]:
     errors: list[str] = []
     runtime = _runtime_environment(environment)
     if runtime not in PRODUCTION_LIKE_ENVIRONMENTS:
@@ -171,6 +187,8 @@ def validate_production_configuration(
 
     configured_secrets: dict[str, str] = {}
     for name in _REQUIRED_PRODUCTION_SECRETS:
+        if name == "SUPABASE_KEY" and not use_aws_provider_contract:
+            continue
         value = _value(environment, name)
         if not value:
             errors.append(f"{name}: required")
@@ -202,11 +220,12 @@ def validate_production_configuration(
     if storage_key and not _valid_fernet_key(storage_key):
         errors.append("DOCUMENT_STORAGE_ENCRYPTION_KEY: invalid 32-byte base64 key")
 
-    supabase_url = _value(environment, "SUPABASE_URL")
-    if not supabase_url:
-        errors.append("SUPABASE_URL: required")
-    elif not _valid_https_origin(supabase_url):
-        errors.append("SUPABASE_URL: explicit HTTPS origin required")
+    if use_aws_provider_contract:
+        supabase_url = _value(environment, "SUPABASE_URL")
+        if not supabase_url:
+            errors.append("SUPABASE_URL: required")
+        elif not _valid_https_origin(supabase_url):
+            errors.append("SUPABASE_URL: explicit HTTPS origin required")
 
     database_url = _value(environment, "DATABASE_URL")
     if not database_url:
@@ -274,40 +293,41 @@ def validate_production_configuration(
         if not _valid_network_list(_value(environment, name)):
             errors.append(f"{name}: explicit non-public networks required")
 
-    if _value(environment, "DOCUMENT_STORAGE_PROVIDER").lower() != "s3":
-        errors.append("DOCUMENT_STORAGE_PROVIDER: s3 required")
-    for name in (
-        "DOCUMENT_STORAGE_S3_BUCKET",
-        "DOCUMENT_STORAGE_S3_REGION",
-        "DOCUMENT_STORAGE_S3_KMS_KEY_ID",
-    ):
-        if not _value(environment, name):
-            errors.append(f"{name}: required")
-
-    if _value(environment, "ENCRYPTION_BACKEND").lower() != "kms":
-        errors.append("ENCRYPTION_BACKEND: kms required")
-    for name in (
-        "AWS_REGION",
-        "KMS_KEY_ID",
-        "MEDICATION_CATALOG_SIGNING_KEY_ID",
-    ):
-        if not _value(environment, name):
-            errors.append(f"{name}: required")
-    if _value(environment, "AWS_PATIENT_SPECIFIC_KMS_KEYS").lower() != "false":
-        errors.append("AWS_PATIENT_SPECIFIC_KMS_KEYS: must be explicitly false")
-
     extraction_provider = _value(environment, "DOCUMENT_EXTRACTION_PROVIDER").lower()
-    if extraction_provider not in {"aws_textract", "remote"}:
-        errors.append("DOCUMENT_EXTRACTION_PROVIDER: production provider required")
-    elif extraction_provider == "aws_textract":
-        if not _value(environment, "DOCUMENT_AI_AWS_REGION"):
-            errors.append("DOCUMENT_AI_AWS_REGION: required")
-    else:
-        api_url = _value(environment, "DOCUMENT_AI_API_URL")
-        if not api_url.startswith("https://"):
-            errors.append("DOCUMENT_AI_API_URL: HTTPS required")
-        if not _value(environment, "DOCUMENT_AI_API_KEY"):
-            errors.append("DOCUMENT_AI_API_KEY: required")
+    if use_aws_provider_contract:
+        if _value(environment, "DOCUMENT_STORAGE_PROVIDER").lower() != "s3":
+            errors.append("DOCUMENT_STORAGE_PROVIDER: s3 required")
+        for name in (
+            "DOCUMENT_STORAGE_S3_BUCKET",
+            "DOCUMENT_STORAGE_S3_REGION",
+            "DOCUMENT_STORAGE_S3_KMS_KEY_ID",
+        ):
+            if not _value(environment, name):
+                errors.append(f"{name}: required")
+
+        if _value(environment, "ENCRYPTION_BACKEND").lower() != "kms":
+            errors.append("ENCRYPTION_BACKEND: kms required")
+        for name in (
+            "AWS_REGION",
+            "KMS_KEY_ID",
+            "MEDICATION_CATALOG_SIGNING_KEY_ID",
+        ):
+            if not _value(environment, name):
+                errors.append(f"{name}: required")
+        if _value(environment, "AWS_PATIENT_SPECIFIC_KMS_KEYS").lower() != "false":
+            errors.append("AWS_PATIENT_SPECIFIC_KMS_KEYS: must be explicitly false")
+
+        if extraction_provider not in {"aws_textract", "remote"}:
+            errors.append("DOCUMENT_EXTRACTION_PROVIDER: production provider required")
+        elif extraction_provider == "aws_textract":
+            if not _value(environment, "DOCUMENT_AI_AWS_REGION"):
+                errors.append("DOCUMENT_AI_AWS_REGION: required")
+        else:
+            api_url = _value(environment, "DOCUMENT_AI_API_URL")
+            if not api_url.startswith("https://"):
+                errors.append("DOCUMENT_AI_API_URL: HTTPS required")
+            if not _value(environment, "DOCUMENT_AI_API_KEY"):
+                errors.append("DOCUMENT_AI_API_KEY: required")
 
     if _value(environment, "PUSH_STATUS_TRANSPORT").lower() != "poll":
         errors.append("PUSH_STATUS_TRANSPORT: poll required")
@@ -351,7 +371,7 @@ def validate_production_configuration(
         else:
             effective_upload_limit = (
                 min(upload_limit, 10 * 1024 * 1024)
-                if extraction_provider == "aws_textract"
+                if use_aws_provider_contract and extraction_provider == "aws_textract"
                 else upload_limit
             )
             if scanner_config.max_bytes < effective_upload_limit:

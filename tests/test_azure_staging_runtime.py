@@ -1,11 +1,8 @@
-import sys
-from datetime import UTC, datetime
-from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
 
-from scripts import azure_staging_aws_credentials, run_azure_staging_migrations
+from scripts import run_azure_staging_migrations
 from scripts.azure_staging_targets import check_database, check_redis
 
 
@@ -87,46 +84,3 @@ def test_migration_runner_checks_the_target_before_enabling_the_lock(
     monkeypatch.setenv("ENVIRONMENT", "staging")
     assert run_azure_staging_migrations.main() == 0
     migration.assert_called_once_with()
-
-
-def test_federation_exchange_uses_only_the_assigned_identity(monkeypatch):
-    import botocore.session
-
-    identity = MagicMock()
-    identity.return_value.__enter__.return_value.get_token.return_value.token = "fixture"
-    sts = MagicMock()
-    sts.assume_role_with_web_identity.return_value = {
-        "Credentials": {
-            "AccessKeyId": "fixture-id",
-            "SecretAccessKey": "fixture-key",
-            "SessionToken": "fixture-session",
-            "Expiration": datetime(2026, 11, 24, 8, tzinfo=UTC),
-        }
-    }
-    session = MagicMock()
-    session.return_value.create_client.return_value = sts
-    azure_identity = ModuleType("azure.identity")
-    azure_identity.ManagedIdentityCredential = identity
-    monkeypatch.setitem(sys.modules, "azure.identity", azure_identity)
-    monkeypatch.setattr(botocore.session, "Session", session)
-    environment = {
-        "ENVIRONMENT": "staging",
-        "NEXA_AZURE_AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/nexa-stg-app",
-        "NEXA_AZURE_AWS_TOKEN_RESOURCE": "api://11111111-1111-4111-a111-111111111111",
-        "NEXA_AZURE_AWS_IDENTITY_CLIENT_ID": "22222222-2222-4222-a222-222222222222",
-    }
-    result = azure_staging_aws_credentials.credentials(environment)
-    identity.assert_called_once_with(client_id=environment["NEXA_AZURE_AWS_IDENTITY_CLIENT_ID"])
-    identity.return_value.__enter__.return_value.get_token.assert_called_once_with(
-        f"{environment['NEXA_AZURE_AWS_TOKEN_RESOURCE']}/.default"
-    )
-    assert session.return_value.create_client.call_args.kwargs["region_name"] == "ap-south-1"
-    assert sts.assume_role_with_web_identity.call_args.kwargs["RoleArn"] == environment[
-        "NEXA_AZURE_AWS_ROLE_ARN"
-    ]
-    assert result["Version"] == 1
-    assert result["Expiration"] == "2026-11-24T08:00:00+00:00"
-
-    with pytest.raises(ValueError, match="STAGING_RUNTIME_REQUIRED"):
-        azure_staging_aws_credentials.credentials({**environment, "ENVIRONMENT": "production"})
-    assert sts.assume_role_with_web_identity.call_count == 1

@@ -102,3 +102,72 @@ def test_unversioned_or_unrelated_vault_rejected(provider, monkeypatch):
         monkeypatch.setenv("AZURE_DEK_KEY_ID", key)
         with pytest.raises(ConfigError, match="version-pinned"):
             get_kms_config()
+
+
+@pytest.mark.asyncio
+async def test_existing_synthetic_field_survives_rewrap(provider, monkeypatch):
+    """Rewrap the same field DEK, not the separate document-storage AES key."""
+    from datetime import datetime, timezone
+    from uuid import UUID
+
+    import boto3
+
+    from app.models.dek_store import PatientDEKStore
+    from app.services import crypto_kms
+
+    key_id = "synthetic-aws-key"
+    plaintext_key = b"\x53" * 32
+    unwrap_calls = []
+
+    def decrypt(**kwargs):
+        assert kwargs == {
+            "CiphertextBlob": b"synthetic-legacy-wrap",
+            "EncryptionContext": {
+                "application": "nexa-care", "patient_id": _PATIENT, "dek_version": "1",
+            },
+            "KeyId": key_id,
+        }
+        unwrap_calls.append(True)
+        return {"Plaintext": plaintext_key}
+
+    monkeypatch.setattr(
+        crypto_kms, "get_kms_config",
+        lambda: SimpleNamespace(kms_key_id=key_id, aws_region="ap-south-1"),
+    )
+    monkeypatch.setattr(boto3, "client", lambda *_args, **_kwargs: SimpleNamespace(decrypt=decrypt))
+    legacy = crypto_kms.AWSKMSProvider()
+    old = PatientDEKStore(
+        patient_id=UUID(_PATIENT), wrapped_dek=b"synthetic-legacy-wrap", dek_iv=b"",
+        dek_version=1, algorithm="AES-256-GCM", wrapping_backend="aws-kms",
+        wrapping_key_type="shared", is_active=True, created_at=datetime.now(timezone.utc),
+    )
+    db = AsyncMock()
+    db.add = lambda row: None
+    pointer = SimpleNamespace(row=old)
+    db.execute.return_value = SimpleNamespace(scalar_one_or_none=lambda: pointer.row)
+    for adapter in (legacy, provider):
+        monkeypatch.setattr(adapter, "_check_erasure_registry", AsyncMock())
+    field = await legacy.encrypt_field(_PATIENT, "synthetic_label", "synthetic text", db)
+    source_key = await legacy._get_plaintext_dek(_PATIENT, 1, db)
+    candidate = PatientDEKStore(
+        patient_id=UUID(_PATIENT), wrapped_dek=provider._crypt(
+            provider._binding(_PATIENT, 1) + source_key, unwrap=False,
+        ), dek_iv=b"", dek_version=1, algorithm="AES-256-GCM",
+        wrapping_backend="azure-key-vault-rsa", wrapping_key_type="shared",
+        patient_wrapping_key_id=_KEY_ID, is_active=True, created_at=datetime.now(timezone.utc),
+    )
+    pointer.row = candidate
+    assert await provider.decrypt_field(_PATIENT, "synthetic_label", field, db) == "synthetic text"
+    with pytest.raises(EncryptionError, match="binding mismatch"):
+        await provider._get_plaintext_dek(_PATIENT, 2, db)
+
+    # Only a non-erased source row is eligible for rollback.
+    pointer.row = old
+    assert await legacy.decrypt_field(_PATIENT, "synthetic_label", field, db) == "synthetic text"
+    assert unwrap_calls
+    assert old.wrapped_dek == b"synthetic-legacy-wrap"
+    for adapter, row in ((legacy, old), (provider, candidate)):
+        row.destroyed_at = datetime.now(timezone.utc)
+        pointer.row = row
+        with pytest.raises(crypto_kms.PatientDataErased):
+            await adapter._get_plaintext_dek(_PATIENT, 1, db)

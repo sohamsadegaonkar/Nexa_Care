@@ -5,7 +5,17 @@ on:
     branches: [main]
     paths:
       - "deploy/azure/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "requirements.txt"
+      - "requirements-azure.txt"
       - "scripts/*azure_staging*.py"
+      - "scripts/container_start.sh"
+      - "app/ai/azure_document_intelligence.py"
+      - "app/services/azure_document_storage.py"
+      - "app/services/azure_key_vault_envelope.py"
+      - "app/services/*medication_catalog*.py"
+      - "tests/test_azure_staging_container_smoke.py"
       - "scripts/staging/check_target.py"
       - "tests/test_azure_staging_runtime.py"
       - "tests/staging/test_staging_target.py"
@@ -51,6 +61,7 @@ jobs:
         run: |
           python -m pip install -r requirements.txt -r requirements_dev.txt
           python -m pytest -q tests/test_azure_staging_runtime.py \
+            tests/test_azure_staging_container_smoke.py \
             tests/staging/test_staging_target.py tests/staging/test_staging_otp_guard.py \
             tests/test_pilot_deployment_hardening.py \
             tests/test_migration_graph.py tests/test_original_document_contract.py
@@ -66,12 +77,7 @@ jobs:
       - name: Build real FastAPI and check its packaged runtime
         run: |
           docker build --build-arg INSTALL_AZURE_SDK=true -t nexa-azure-api:ci .
-          docker run --rm --network none --entrypoint python nexa-azure-api:ci -c \
-            'import azure.identity; import boto3; from pathlib import Path; assert Path("/etc/ssl/certs/ca-certificates.crt").is_file()'
-          if docker run --rm --network none -e ENVIRONMENT=staging nexa-azure-api:ci > "$RUNNER_TEMP/unsafe-start.log" 2>&1; then
-            exit 1
-          fi
-          grep -Fx 'ERROR: unsafe container startup configuration' "$RUNNER_TEMP/unsafe-start.log"
+          python3 scripts/azure_staging_container_smoke.py
       - name: Build the original Next frontend and run readiness tests
         run: |
           docker build --target build -f nexa-client/Dockerfile.azure-staging -t nexa-azure-web:ci \

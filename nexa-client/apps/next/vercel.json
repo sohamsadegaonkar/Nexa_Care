@@ -1,4 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "installCommand": "corepack enable && yarn install --immutable"
+  "installCommand": "corepack enable && yarn install --immutable",
+  "git": {
+    "deploymentEnabled": {
+      "review/nexa-azure-startup-20261208": false
+    }
+  }
 }

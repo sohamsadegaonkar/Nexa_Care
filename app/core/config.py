@@ -17,7 +17,10 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from urllib.parse import urlparse
+
 from dotenv import load_dotenv
+
+from app.core.azure_staging_runtime_scope import allows_azure_provider_environment
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # Resolve the repository .env independently of the process working directory.
@@ -312,7 +315,7 @@ def get_document_extraction_config() -> DocumentExtractionConfig:
             "DOCUMENT_AI_MAX_ATTEMPTS is deprecated; configure separate provider and job retry budgets"
         )
     if provider == "azure_document_intelligence":
-        if environment not in {"local", "development", "test"}:
+        if not allows_azure_provider_environment(environment):
             raise ConfigError("Azure extraction is not qualified for this environment")
         if os.getenv("AZURE_DOCUMENT_AI_SYNTHETIC_ONLY") != "YES":
             raise ConfigError("Azure extraction requires synthetic-only opt-in")
@@ -413,8 +416,8 @@ def get_document_storage_config() -> DocumentStorageConfig:
             s3_kms_key_id=_require_env("DOCUMENT_STORAGE_S3_KMS_KEY_ID"),
         )
     if provider == "azure_blob":
-        # A development candidate, not a production storage/key migration.
-        if environment not in {"local", "development", "test"}:
+        # Hosted staging also requires a dependency-checked application scope.
+        if not allows_azure_provider_environment(environment):
             raise ConfigError("Azure document storage is not qualified for this environment")
         if os.getenv("DOCUMENT_STORAGE_AZURE_SYNTHETIC_ONLY") != "YES":
             raise ConfigError("Azure document storage requires explicit synthetic-only opt-in")
@@ -569,7 +572,7 @@ def get_kms_config() -> KMSConfig:
     backend = os.getenv("ENCRYPTION_BACKEND", "local").strip().lower()
     root_secret = os.getenv("KEK_ROOT_SECRET")
     if backend == "azure_key_vault":
-        if runtime_environment() not in {"local", "development", "test"}:
+        if not allows_azure_provider_environment(runtime_environment()):
             raise ConfigError("Azure Key Vault wrapping is not qualified for this environment")
         if os.getenv("AZURE_KMS_SYNTHETIC_ONLY") != "YES":
             raise ConfigError("Azure Key Vault wrapping requires synthetic-only opt-in")
