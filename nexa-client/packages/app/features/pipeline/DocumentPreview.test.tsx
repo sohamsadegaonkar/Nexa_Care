@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderWithTamagui } from '../../../../test/test-utils'
 import { Provider } from '../../provider'
 import { ApiError, NexaApiClient } from '../../utils/apiClient'
-import { DocumentPreview } from './DocumentPreview'
+import { DocumentPreview, type BBoxField } from './DocumentPreview'
 
 const originalCreateObjectURL = Object.getOwnPropertyDescriptor(URL, 'createObjectURL')
 const originalRevokeObjectURL = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL')
@@ -57,6 +57,40 @@ describe('pipeline source document preview', () => {
     expect(screen.getByRole('button', { name: 'Load original source document' })).toBeTruthy()
     expect(screen.queryByLabelText('Original source document')).toBeNull()
     expect(document.querySelectorAll('svg rect')).toHaveLength(0)
+  })
+
+  it('labels extraction as ALPHA and counts only candidates on the selected page', () => {
+    const source = vi.spyOn(NexaApiClient, 'getExtractionJobDocument')
+    const fields: BBoxField[] = [1, 2, 2].map((page, index) => ({
+      field_id: `fixture-${index}`,
+      field_name: 'Synthetic field',
+      source_page: page,
+      source_bbox: null,
+      status: 'needs_review',
+      risk_level: 'LOW_RISK',
+    }))
+    const preview = (currentPage: number) => (
+      <DocumentPreview
+        jobId="synthetic-job"
+        consentToken="synthetic-capability"
+        totalPages={3}
+        fields={fields}
+        highlightedFieldId={null}
+        currentPage={currentPage}
+        onPageChange={vi.fn()}
+      />
+    )
+
+    const { rerender } = renderWithTamagui(preview(1))
+    expect(screen.getByText('ALPHA · Extracted fields need clinical verification.')).toBeTruthy()
+    expect(screen.getByText('1 extracted field candidate on this page')).toBeTruthy()
+
+    rerender(<Provider defaultTheme="light">{preview(2)}</Provider>)
+    expect(screen.getByText('2 extracted field candidates on this page')).toBeTruthy()
+
+    rerender(<Provider defaultTheme="light">{preview(3)}</Provider>)
+    expect(screen.getByText('0 extracted field candidates on this page')).toBeTruthy()
+    expect(source).not.toHaveBeenCalled()
   })
 
   it('loads the PDF through the consent-gated API and revokes its object URL', async () => {

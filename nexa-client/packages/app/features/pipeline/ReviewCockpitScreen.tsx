@@ -1,6 +1,8 @@
 /**
  * Review cockpit screen — side-by-side source document and field cards.
  *
+ * ALPHA — AI-assisted extraction results require clinical verification before commitment.
+ *
  * Layout:
  *   Left:  DocumentPreview — authorized original source with bounding-box
  *          overlays for image sources. When a field card is hovered or

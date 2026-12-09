@@ -1,4 +1,9 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "installCommand": "corepack enable && yarn install --immutable"
+  "installCommand": "corepack enable && yarn install --immutable",
+  "git": {
+    "deploymentEnabled": {
+      "n2/reviewed-records-ui-main": false
+    }
+  }
 }

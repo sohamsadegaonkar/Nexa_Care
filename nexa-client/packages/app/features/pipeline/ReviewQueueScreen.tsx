@@ -1,6 +1,8 @@
 /**
  * Review queue screen — list all flagged fields needing human adjudication.
  *
+ * ALPHA — AI-assisted extraction results require clinical verification before commitment.
+ *
  * Fetches GET /api/v2/pipeline/review-queue and displays items grouped by
  * job. Each item shows document title, flagged field count, highest risk
  * level, and queued timestamp.
