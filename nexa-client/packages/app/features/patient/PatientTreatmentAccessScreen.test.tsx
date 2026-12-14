@@ -91,6 +91,37 @@ describe('PatientTreatmentAccessScreen', () => {
     expect(screen.getByText('REVOKED')).toBeTruthy()
   })
 
+  it('announces loading without showing empty session results', () => {
+    vi.mocked(NexaApiClient.getSelfConsentHistory).mockReturnValueOnce(new Promise(() => {}))
+
+    renderWithTamagui(<PatientTreatmentAccessScreen />)
+
+    expect(screen.getAllByRole('heading', { name: 'Treatment session access' })).toHaveLength(1)
+    expect(screen.getByRole('status').textContent).toContain('Loading treatment access records')
+    expect(screen.queryByText(/sessions in the current list/i)).toBeNull()
+  })
+
+  it('shows a session error, then bounded empty states only after a successful retry', async () => {
+    vi.mocked(NexaApiClient.getSelfConsentHistory)
+      .mockRejectedValueOnce(new Error('Synthetic read failure'))
+      .mockResolvedValueOnce([])
+
+    renderWithTamagui(<PatientTreatmentAccessScreen />)
+
+    expect(await screen.findByRole('alert')).toBeTruthy()
+    expect(screen.getAllByRole('heading', { name: 'Treatment session access' })).toHaveLength(1)
+    expect(screen.queryByRole('heading', { name: 'Active Treatment Access' })).toBeNull()
+    expect(screen.queryByText(/sessions in the current list/i)).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Try Again' }))
+
+    expect(await screen.findByText('No active treatment sessions in the current list.')).toBeTruthy()
+    expect(screen.getByText('No past treatment sessions in the current list.')).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(NexaApiClient.getSelfConsentHistory).toHaveBeenCalledTimes(2)
+    expect(NexaApiClient.revokeSelfConsentGrant).not.toHaveBeenCalled()
+  })
+
   it('renders Revoke Access button only for active grants', async () => {
     renderWithTamagui(<PatientTreatmentAccessScreen />)
 
