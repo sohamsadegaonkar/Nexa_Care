@@ -1,5 +1,6 @@
 import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { Provider } from '../../provider'
 import { renderWithTamagui } from '../../../../test/test-utils'
 import { ApiError, NexaApiClient } from '../../utils/apiClient'
 import { PatientRecordViewerScreen } from './PatientRecordViewerScreen'
@@ -282,4 +283,84 @@ describe('PatientRecordViewerScreen capability handoff', () => {
     expect(screen.queryByText('+ Add External Record')).toBeNull()
   })
 
+})
+
+describe('authorized history continuation', () => {
+  const event = (title: string) => ({
+    event_id: title, event_type: 'DOCUMENT', title, summary: 'Synthetic report',
+    event_date: '2026-09-18T12:00:00Z', source: 'unknown',
+  })
+  const first = { patient_id: 'patient-1', events: [event('Latest report')], next_cursor: 'page-two' }
+  const second = { patient_id: 'patient-1', events: [event('Older report')], next_cursor: null }
+
+  beforeEach(() => {
+    vi.restoreAllMocks()
+    clearAccessGrant.mockReset()
+    accessGrant = {
+      requestId: 'request-1', patientId: 'patient-1', consentToken: 'memory-only',
+      purpose: 'treatment', scope: 'clinical', expiresAt: '2099-01-01T00:00:00Z',
+    }
+    vi.spyOn(NexaApiClient, 'getPatientSummary').mockResolvedValue({
+      patient_id: 'patient-1',
+      pii: { patient_name: '[REDACTED]', phone: '', aadhaar_abha_id: '' },
+      clinical_summary: {
+        blood_group: '', allergies: [], chronic_conditions: [], active_medications: [],
+      },
+      shard_scope: 'clinical',
+    })
+  })
+
+  async function openTimeline() {
+    const view = renderWithTamagui(<PatientRecordViewerScreen />)
+    fireEvent.click(await screen.findByText('Timeline'))
+    await screen.findByText('Latest report')
+    return view
+  }
+
+  it('retries the same cursor and goes back without retaining earlier rows', async () => {
+    const read = vi.spyOn(NexaApiClient, 'getPatientTimeline')
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(second)
+      .mockResolvedValue(first)
+    await openTimeline()
+    fireEvent.click(screen.getByText('Older events'))
+    await screen.findByText(/Could not load that page/)
+    expect(screen.getByText('Latest report')).toBeTruthy()
+    fireEvent.click(screen.getByText('Older events'))
+    await screen.findByText('Older report')
+    expect(read).toHaveBeenNthCalledWith(3, 'patient-1', 'memory-only', 'hospital-1', 20, 'page-two')
+    expect(screen.queryByText('Latest report')).toBeNull()
+    expect(screen.queryByText('Older events')).toBeNull()
+    fireEvent.click(screen.getByText('Newer events'))
+    await screen.findByText('Latest report')
+    expect(screen.queryByText('Older report')).toBeNull()
+    expect(clearAccessGrant).not.toHaveBeenCalled()
+  })
+
+  it.each([401, 403, 410])('discards clinical data on page rejection %s', async (status) => {
+    vi.spyOn(NexaApiClient, 'getPatientTimeline').mockResolvedValueOnce(first)
+      .mockRejectedValue(new ApiError('Denied', status, 'ACCESS_DENIED', false))
+    await openTimeline()
+    fireEvent.click(screen.getByText('Older events'))
+    await screen.findByText('Access Error')
+    expect(clearAccessGrant).toHaveBeenCalled()
+    expect(screen.queryByText('Latest report')).toBeNull()
+  })
+
+  it('discards an earlier request that resolves after the grant is removed', async () => {
+    let resolvePage!: (result: typeof second) => void
+    const pending = new Promise<typeof second>(resolve => { resolvePage = resolve })
+    const read = vi.spyOn(NexaApiClient, 'getPatientTimeline')
+      .mockResolvedValueOnce(first).mockReturnValueOnce(pending)
+    const view = await openTimeline()
+    fireEvent.click(screen.getByText('Older events'))
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2))
+    accessGrant = null
+    view.rerender(<Provider defaultTheme="light"><PatientRecordViewerScreen /></Provider>)
+    await screen.findByText('Access Error')
+    await act(async () => { resolvePage(second); await pending })
+    expect(screen.queryByText('Older report')).toBeNull()
+    expect(screen.queryByText('Latest report')).toBeNull()
+  })
 })

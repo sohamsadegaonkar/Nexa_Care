@@ -46,6 +46,23 @@ describe('shared API transport', () => {
     expect(init.headers.Authorization).toBeUndefined()
   })
 
+  it('keeps timeline cursors in the consent-bound request headers', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ patient_id: 'synthetic', events: [], next_cursor: null }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    ))
+    vi.stubGlobal('fetch', fetchMock)
+    const { NexaApiClient, setAuthTokenProvider } = await loadClient()
+    setAuthTokenProvider(() => 'synthetic-provider-session')
+    await NexaApiClient.getPatientTimeline('synthetic', 'test-grant', 'hospital', 20, 'page-two')
+    const [url, init] = requiredMockCall(fetchMock.mock.calls)
+    expect(url).not.toContain('page-two')
+    expect(url).not.toContain('test-grant')
+    const headers = new Headers(init.headers)
+    expect(headers.get('X-Page-Cursor')).toBe('page-two')
+    expect(headers.get('X-Consent-Token')).toBe('test-grant')
+  })
+
   it('loads extraction source bytes with consent in a header and no patient data in the URL', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response('source bytes', {

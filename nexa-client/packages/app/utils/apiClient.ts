@@ -399,13 +399,15 @@ export interface PatientTimelineResponse {
   patient_id: string
   events: Array<{
     event_id: string
-    event_type: 'ENCOUNTER' | 'LAB_RESULT' | 'PRESCRIPTION' | 'DOCUMENT_INGESTED'
+    event_type: string
     title: string
-    description: string
+    summary: string
     event_date: string
-    provider_name: string
-    hospital_name: string
-    data_payload: Record<string, any>
+    source?: string
+    source_display?: string
+    confidence?: number | null
+    risk_level?: string | null
+    badges?: string[]
   }>
   next_cursor: string | null
 }
@@ -1470,7 +1472,6 @@ export const NexaApiClient = {
     cursor?: string
   ): Promise<PatientTimelineResponse> {
     const params = new URLSearchParams({ limit: String(limit) })
-    if (cursor) params.append('cursor', cursor)
     return request<PatientTimelineResponse>(
       `/api/v2/patient/${patientId}/timeline?${params.toString()}`,
       {
@@ -1480,6 +1481,7 @@ export const NexaApiClient = {
         'X-Consent-Token': consentToken,
         'X-Consent-Purpose': 'timeline_view',
         'X-Hospital-Id': hospitalId,
+        ...(cursor ? { 'X-Page-Cursor': cursor } : {}),
       }
     )
   },

@@ -242,7 +242,13 @@ function ProvenanceBadge({
         color="$gray10"
         fontSize={11}
       >
-        Manual entry
+        {source === 'human_adjudicated'
+          ? 'Human reviewed'
+          : source === 'patient_import' || source === 'patient_uploaded'
+            ? 'Patient imported'
+            : source === 'unknown'
+              ? 'Origin unknown'
+              : source === 'clinician_recorded' ? 'Clinician recorded' : 'Manual entry'}
       </Text>
     </Card>
   )
@@ -327,6 +333,13 @@ export function PatientRecordViewerScreen() {
   const [summary, setSummary] = useState<PatientSummary | null>(null)
   const [timeline, setTimeline] = useState<TimelineEntry[]>([])
   const [timelineUnavailable, setTimelineUnavailable] = useState(false)
+  const nextCursorRef = useRef<string | null>(null)
+  const [paging, setPaging] = useState(false)
+  const [pageError, setPageError] = useState(false)
+  // Only keep the displayed page and the previous cursor positions in memory.
+  const positions = useRef<string[]>([])
+  const generation = useRef(0)
+  const [loadedGrant, setLoadedGrant] = useState<typeof accessGrant | null>(null)
   const consentValidation: ConsentValidation | null = useMemo(
     () =>
       accessGrant
@@ -371,10 +384,23 @@ export function PatientRecordViewerScreen() {
 
   // ── Fetch patient record ──────────────────────────────────────────────
 
-  const fetchRecord = useCallback(async () => {
+  const clearRecord = useCallback(() => {
+    generation.current += 1
+    fetchInFlightRef.current = false
+    positions.current = []
+    setLoadedGrant(null)
+    setSummary(null)
+    setTimeline([])
+    setTimelineUnavailable(false)
+    nextCursorRef.current = null
+    setPaging(false)
+    setPageError(false)
+  }, [])
+
+  const fetchRecord = useCallback(async (direction?: 'older' | 'newer') => {
     if (fetchInFlightRef.current) return
 
-    if (!patientId || !accessGrant || accessGrant.patientId !== patientId || !hospitalId) {
+    if (!isAuthenticated || !patientId || !accessGrant || !hospitalId) {
       setError(
         'Approved access is no longer available. Return to consent history and securely reclaim access.'
       )
@@ -382,11 +408,29 @@ export function PatientRecordViewerScreen() {
       return
     }
 
+    if (direction && isBreakGlassGrant(accessGrant.purpose)) return
+    if (direction === 'older' && !nextCursorRef.current) return
+    if (direction === 'newer' && !positions.current.length) return
+    const epoch = generation.current
+    const expires = Date.parse(accessGrant.expiresAt)
+    const current = () => {
+      if (epoch !== generation.current) return false
+      if (Date.now() < expires) return true
+      clearRecord()
+      clearAccessGrant()
+      setViewerState('expired')
+      return false
+    }
+    if (!current()) return
     fetchInFlightRef.current = true
+    setPaging(true)
+    if (direction) setPageError(false)
 
     try {
       if (isBreakGlassGrant(accessGrant.purpose)) {
         const data = await NexaApiClient.getEmergencySummary(patientId, accessGrant.consentToken)
+        if (!current()) return
+        setLoadedGrant(accessGrant)
         setSummary(mapEmergencySummary(data))
         setTimeline([]) // Emergency summary has no timeline; the routine timeline endpoint rejects break-glass tokens.
         setTimelineUnavailable(false)
@@ -400,6 +444,8 @@ export function PatientRecordViewerScreen() {
         hospitalId,
         'clinical_summary'
       )) as any
+      if (!current()) return
+      if (data.patient_id !== patientId) throw new Error('Record identity mismatch')
       const mapped: PatientSummary = {
         patient_id: data.patient_id,
         pii: { patient_name: data.pii?.patient_name ?? 'Unknown', phone: data.pii?.phone ?? '' },
@@ -423,36 +469,60 @@ export function PatientRecordViewerScreen() {
           ['clinical', 'full', 'clinical_record', 'timeline_view'].includes(scope)
         ) ?? false
 
-      setTimeline([])
-      setTimelineUnavailable(false)
       if (scopeAllowsTimeline) {
+        const history = positions.current
+        const target = direction === 'older'
+          ? [...history, nextCursorRef.current!]
+          : direction === 'newer' ? history.slice(0, -1) : history
+        const cursor = target[target.length - 1]
         try {
-          const tlData = (await NexaApiClient.getPatientTimeline(
-            patientId,
-            accessGrant.consentToken,
-            hospitalId
-          )) as any
-          setTimeline(tlData?.events ?? [])
+          const tlData = cursor
+            ? await NexaApiClient.getPatientTimeline(
+                patientId, accessGrant.consentToken, hospitalId, 20, cursor
+              )
+            : await NexaApiClient.getPatientTimeline(
+                patientId, accessGrant.consentToken, hospitalId
+              )
+          if (!current()) return
+          if (tlData.patient_id !== patientId || !Array.isArray(tlData.events) ||
+              (tlData.next_cursor !== null && (!tlData.next_cursor ||
+               typeof tlData.next_cursor !== 'string' || target.includes(tlData.next_cursor)))) {
+            throw new Error('Invalid timeline page')
+          }
+          positions.current = target
+          setTimeline(tlData.events)
+          nextCursorRef.current = tlData.next_cursor
+          setTimelineUnavailable(false)
+          if (direction) setPageError(false)
         } catch (timelineError) {
+          if (!current()) return
           // A revoked or invalid capability is terminal even if the summary
           // was fetched just before it. Never keep showing previously read PHI.
           if (
             timelineError instanceof ApiError &&
-            (timelineError.status === 401 || timelineError.status === 403)
+            [401, 403, 410].includes(timelineError.status)
           ) {
             throw timelineError
           }
-          // A transient timeline failure is not evidence of an empty history.
-          setTimelineUnavailable(true)
+          if (direction) {
+            // Leave the current page and cursor intact for a retry.
+            setPageError(true)
+          } else {
+            setTimeline([])
+            setTimelineUnavailable(true)
+          }
         }
       }
 
+      setLoadedGrant(accessGrant)
       setViewerState('active')
     } catch (caught) {
+      if (!current()) return
       const terminalAccessFailure =
-        caught instanceof ApiError && (caught.status === 401 || caught.status === 403)
+        caught instanceof ApiError && [401, 403, 410].includes(caught.status)
 
       if (terminalAccessFailure) {
+        clearRecord()
         clearAccessGrant()
         setError('Approved access is no longer valid. Request or reclaim access again.')
       } else {
@@ -463,13 +533,22 @@ export function PatientRecordViewerScreen() {
 
       setViewerState('error')
     } finally {
-      fetchInFlightRef.current = false
+      if (epoch === generation.current) {
+        fetchInFlightRef.current = false
+        setPaging(false)
+      }
     }
-  }, [accessGrant, clearAccessGrant, hospitalId, patientId, consentValidation?.scope])
+  }, [accessGrant, clearAccessGrant, clearRecord, hospitalId, patientId, isAuthenticated, consentValidation?.scope])
 
   useEffect(() => {
-    fetchRecord()
-  }, [fetchRecord])
+    clearRecord()
+    setViewerState('loading')
+    void fetchRecord()
+    return () => {
+      generation.current += 1
+      fetchInFlightRef.current = false
+    }
+  }, [clearRecord, fetchRecord])
 
   useEffect(() => {
     if (!accessGrant) return
@@ -479,32 +558,31 @@ export function PatientRecordViewerScreen() {
     )
     setSecondsRemaining(remaining)
     if (remaining <= 0) {
+      clearRecord()
       clearAccessGrant()
       setViewerState('expired')
     }
-  }, [accessGrant, clearAccessGrant])
+  }, [accessGrant, clearAccessGrant, clearRecord])
 
   // ── Consent expiry countdown ──────────────────────────────────────────
 
   useEffect(() => {
-    if (viewerState !== 'active' || secondsRemaining === null) return
+    if (viewerState !== 'active' || !accessGrant) return
+    const expires = Date.parse(accessGrant.expiresAt)
     expiryTimerRef.current = setInterval(() => {
-      setSecondsRemaining((prev) => {
-        if (prev === null || prev <= 1) {
-          clearAccessGrant()
-          setViewerState('expired')
-          return 0
-        }
-        return prev - 1
-      })
+      const remaining = Math.max(0, Math.floor((expires - Date.now()) / 1000))
+      setSecondsRemaining(remaining)
+      if (!remaining) {
+        clearRecord()
+        clearAccessGrant()
+        setViewerState('expired')
+      }
     }, 1000)
     return () => {
-      if (expiryTimerRef.current) {
-        clearInterval(expiryTimerRef.current)
-        expiryTimerRef.current = null
-      }
+      if (expiryTimerRef.current) clearInterval(expiryTimerRef.current)
+      expiryTimerRef.current = null
     }
-  }, [clearAccessGrant, viewerState, secondsRemaining !== null])
+  }, [accessGrant, clearAccessGrant, clearRecord, viewerState])
 
   // ── Periodic consent revalidation (every 10 seconds) ──────────────────
 
@@ -688,7 +766,7 @@ export function PatientRecordViewerScreen() {
     )
   }
 
-  if (!summary) return null
+  if (!summary || !accessGrant || loadedGrant !== accessGrant) return null
 
   const allergies = summary.clinical_summary?.allergies ?? []
   const vitals = summary.clinical_summary?.latest_vitals ?? []
@@ -1306,6 +1384,7 @@ export function PatientRecordViewerScreen() {
               consentToken={accessGrant?.consentToken ?? ''}
               hospitalId={hospitalId}
               onAuthorizationFailure={() => {
+                clearRecord()
                 clearAccessGrant()
                 setError('Consent is no longer valid. Request or reclaim access again.')
                 setViewerState('error')
@@ -1330,9 +1409,9 @@ export function PatientRecordViewerScreen() {
             ) : timeline.length === 0 ? (
               <Paragraph color="$color11">No timeline events recorded in the available history.</Paragraph>
             ) : (
-              timeline.map((t) => (
+              timeline.map((t, index) => (
                 <YStack
-                  key={t.event_id}
+                  key={`${t.event_type}-${t.event_id}-${index}`}
                   backgroundColor="$color2"
                   borderRadius="$3"
                   padding="$3"
@@ -1404,6 +1483,27 @@ export function PatientRecordViewerScreen() {
                   )}
                 </YStack>
               ))
+            )}
+            {pageError && (
+              <Paragraph color="$orange10">
+                Could not load that page. The current page is unchanged. Try again.
+              </Paragraph>
+            )}
+            {timelineUnavailable ? (
+              <Button onPress={() => void fetchRecord()} disabled={paging}>Retry timeline</Button>
+            ) : (
+              <XStack gap="$3" flexWrap="wrap">
+                {positions.current.length > 0 && (
+                  <Button onPress={() => void fetchRecord('newer')} disabled={paging}>
+                    Newer events
+                  </Button>
+                )}
+                {nextCursorRef.current && (
+                  <Button onPress={() => void fetchRecord('older')} disabled={paging}>
+                    Older events
+                  </Button>
+                )}
+              </XStack>
             )}
           </YStack>
         )}
