@@ -18,9 +18,9 @@ from datetime import datetime, timezone
 from time import perf_counter
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.consent_gate import require_consent, require_self_patient_access
@@ -32,6 +32,7 @@ from app.core.dependencies import (
 )
 from app.security.provider_capabilities import ClinicalCapability
 from app.models.clinical_encounter import ClinicalEncounter
+from app.models.patient_external_record_import import PatientExternalRecordImport
 from app.models.patient_records import (
     Allergy,
     DocumentReference,
@@ -150,32 +151,43 @@ def _decode_access_history_cursor(cursor: str | None) -> tuple[str | None, str |
     return created_at.isoformat(), str(audit_id)
 
 
-def _encode_keyset_cursor(occurred_at: datetime | str, item_id: uuid.UUID | str) -> str:
+# A UUID is unique within its table. The source breaks equal time/UUID ties
+# across tables. Older two-part cursors still resume after their original key.
+_TIMELINE_SOURCES = ("", "document", "event", "lab", "medication", "vital")
+_Position = tuple[datetime, uuid.UUID, str] | None
+
+
+def _encode_keyset_cursor(
+    occurred_at: datetime | str, item_id: uuid.UUID | str, source: str = ""
+) -> str:
     dt_str = (
         occurred_at.isoformat()
         if isinstance(occurred_at, datetime)
         else str(occurred_at)
     )
     payload = json.dumps(
-        {"occurred_at": dt_str, "id": str(item_id)},
+        {"occurred_at": dt_str, "id": str(item_id), "source": source},
         separators=(",", ":"),
     ).encode("utf-8")
     return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
 
 
-def _decode_keyset_cursor(cursor: str | None) -> tuple[datetime | None, str | None]:
-    if cursor is None or not str(cursor).strip():
-        return None, None
+def _page_position(cursor: str | None) -> _Position:
+    if cursor is None or cursor == "":
+        return None
     try:
-        padded = str(cursor) + "=" * (-len(str(cursor)) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        if len(cursor) > 512:
+            raise ValueError("Oversized cursor")
+        padded = cursor + "=" * (-len(cursor) % 4)
+        payload = json.loads(base64.b64decode(padded, altchars=b"-_", validate=True))
         raw_dt = str(payload["occurred_at"]).replace("Z", "+00:00")
         occurred_at = datetime.fromisoformat(raw_dt)
         if occurred_at.tzinfo is None:
             occurred_at = occurred_at.replace(tzinfo=timezone.utc)
-        item_id = str(payload["id"]).strip()
-        if not item_id:
-            raise ValueError("Empty ID in cursor")
+        item_id = uuid.UUID(str(payload["id"]))
+        source = payload.get("source", "")
+        if source not in _TIMELINE_SOURCES:
+            raise ValueError("Unknown source")
     except (
         KeyError,
         TypeError,
@@ -191,7 +203,43 @@ def _decode_keyset_cursor(cursor: str | None) -> tuple[datetime | None, str | No
                 "message": "Pagination cursor is malformed or invalid",
             },
         ) from None
-    return occurred_at, item_id
+    return occurred_at, item_id, source
+
+
+def _decode_keyset_cursor(cursor: str | None) -> tuple[datetime | None, str | None]:
+    position = _page_position(cursor)
+    return (position[0], str(position[1])) if position else (None, None)
+
+
+def _window(stmt, clock, pk, position: _Position, size: int, source: str = ""):
+    """Exclude the cursor in SQL so the extra row always means more history."""
+    if position:
+        at, item_id, last_source = position
+        key = tuple_(clock, pk)
+        boundary = (at, item_id)
+        # For a lower-ranked stream only, the exact pair still lies ahead.
+        stmt = stmt.where(key <= boundary if source < last_source else key < boundary)
+    return stmt.order_by(clock.desc(), pk.desc()).limit(size + 1)
+
+
+def _merged_page(
+    rows: list[dict[str, Any]], size: int, time_key: str, id_key: str
+) -> tuple[list[dict[str, Any]], str | None]:
+    # Match PostgreSQL timestamptz ordering even across offsets or fractional seconds.
+    rows.sort(
+        key=lambda row: (
+            datetime.fromisoformat(row[time_key]), row[id_key], row["_stream"]
+        ),
+        reverse=True,
+    )
+    page = rows[:size]
+    cursor = None
+    if len(rows) > size:
+        last = page[-1]
+        cursor = _encode_keyset_cursor(last[time_key], last[id_key], last["_stream"])
+    for row in page:
+        del row["_stream"]
+    return page, cursor
 
 
 def _apply_no_store_headers(response: Response) -> None:
@@ -605,7 +653,7 @@ async def get_my_records_by_category(
     _apply_no_store_headers(response)
     pid_uuid = _parse_uuid(patient_id)
     bounded_limit = max(1, min(int(limit), 50))
-    cursor_dt, cursor_id = _decode_keyset_cursor(cursor)
+    position = _page_position(cursor)
 
     cat_norm = category.strip().lower()
     if cat_norm not in {"allergies", "medications", "vitals", "labs", "documents"}:
@@ -622,11 +670,10 @@ async def get_my_records_by_category(
 
     if cat_norm == "allergies":
         stmt = select(Allergy).where(Allergy.patient_id == pid_uuid)
-        res = await db.execute(stmt)
-        all_algs = res.scalars().all()
-        all_algs.sort(key=lambda a: str(a.id), reverse=True)
-        if cursor_id:
-            all_algs = [a for a in all_algs if str(a.id) < cursor_id]
+        if position:
+            stmt = stmt.where(Allergy.id < position[1])
+        stmt = stmt.order_by(Allergy.id.desc()).limit(bounded_limit + 1)
+        all_algs = (await db.execute(stmt)).scalars().all()
         page = all_algs[:bounded_limit]
         if len(all_algs) > bounded_limit and page:
             next_cursor = _encode_keyset_cursor(datetime.now(timezone.utc), page[-1].id)
@@ -645,16 +692,8 @@ async def get_my_records_by_category(
 
     elif cat_norm == "medications":
         stmt = select(Medication).where(Medication.patient_id == pid_uuid)
-        if cursor_dt:
-            stmt = stmt.where(Medication.prescribed_at <= cursor_dt)
-        stmt = stmt.order_by(Medication.prescribed_at.desc(), Medication.id.desc()).limit(bounded_limit + 1)
-        res = await db.execute(stmt)
-        med_rows = res.scalars().all()
-        if cursor_dt and cursor_id:
-            med_rows = [
-                m for m in med_rows
-                if (m.prescribed_at < cursor_dt or (m.prescribed_at == cursor_dt and str(m.id) < cursor_id))
-            ]
+        stmt = _window(stmt, Medication.prescribed_at, Medication.id, position, bounded_limit)
+        med_rows = (await db.execute(stmt)).scalars().all()
         page = med_rows[:bounded_limit]
         if len(med_rows) > bounded_limit and page:
             next_cursor = _encode_keyset_cursor(page[-1].prescribed_at, page[-1].id)
@@ -675,16 +714,8 @@ async def get_my_records_by_category(
 
     elif cat_norm == "vitals":
         stmt = select(Vitals).where(Vitals.patient_id == pid_uuid)
-        if cursor_dt:
-            stmt = stmt.where(Vitals.recorded_at <= cursor_dt)
-        stmt = stmt.order_by(Vitals.recorded_at.desc(), Vitals.id.desc()).limit(bounded_limit + 1)
-        res = await db.execute(stmt)
-        v_rows = res.scalars().all()
-        if cursor_dt and cursor_id:
-            v_rows = [
-                v for v in v_rows
-                if (v.recorded_at < cursor_dt or (v.recorded_at == cursor_dt and str(v.id) < cursor_id))
-            ]
+        stmt = _window(stmt, Vitals.recorded_at, Vitals.id, position, bounded_limit)
+        v_rows = (await db.execute(stmt)).scalars().all()
         page = v_rows[:bounded_limit]
         if len(v_rows) > bounded_limit and page:
             next_cursor = _encode_keyset_cursor(page[-1].recorded_at, page[-1].id)
@@ -741,16 +772,8 @@ async def get_my_records_by_category(
 
     elif cat_norm == "labs":
         stmt = select(LabResult).where(LabResult.patient_id == pid_uuid)
-        if cursor_dt:
-            stmt = stmt.where(LabResult.recorded_at <= cursor_dt)
-        stmt = stmt.order_by(LabResult.recorded_at.desc(), LabResult.id.desc()).limit(bounded_limit + 1)
-        res = await db.execute(stmt)
-        lab_rows = res.scalars().all()
-        if cursor_dt and cursor_id:
-            lab_rows = [
-                lab_item for lab_item in lab_rows
-                if (lab_item.recorded_at < cursor_dt or (lab_item.recorded_at == cursor_dt and str(lab_item.id) < cursor_id))
-            ]
+        stmt = _window(stmt, LabResult.recorded_at, LabResult.id, position, bounded_limit)
+        lab_rows = (await db.execute(stmt)).scalars().all()
         page = lab_rows[:bounded_limit]
         if len(lab_rows) > bounded_limit and page:
             next_cursor = _encode_keyset_cursor(page[-1].recorded_at, page[-1].id)
@@ -773,19 +796,12 @@ async def get_my_records_by_category(
 
     elif cat_norm == "documents":
         stmt = select(DocumentReference).where(DocumentReference.patient_id == pid_uuid)
-        if cursor_dt:
-            stmt = stmt.where(DocumentReference.uploaded_at <= cursor_dt)
-        stmt = stmt.order_by(DocumentReference.uploaded_at.desc(), DocumentReference.id.desc()).limit(bounded_limit + 1)
-        res = await db.execute(stmt)
-        doc_rows = res.scalars().all()
-        if cursor_dt and cursor_id:
-            doc_rows = [
-                d for d in doc_rows
-                if (d.uploaded_at < cursor_dt or (d.uploaded_at == cursor_dt and str(d.id) < cursor_id))
-            ]
+        stmt = _window(stmt, DocumentReference.uploaded_at, DocumentReference.id, position, bounded_limit)
+        doc_rows = (await db.execute(stmt)).scalars().all()
         page = doc_rows[:bounded_limit]
         if len(doc_rows) > bounded_limit and page:
             next_cursor = _encode_keyset_cursor(page[-1].uploaded_at, page[-1].id)
+        imported = await _patient_import_ids(db, pid_uuid, page)
         for d in page:
             doc_type_clean = (d.document_type or "Document").replace("_", " ").title()
             records.append({
@@ -794,8 +810,7 @@ async def get_my_records_by_category(
                 "title": f"Document ({doc_type_clean})",
                 "document_type": d.document_type,
                 "uploaded_at": d.uploaded_at.isoformat() if d.uploaded_at else None,
-                "source": "patient_uploaded",
-                "source_display": "Imported by you from an external report",
+                **_document_origin(d.id in imported),
                 "has_source_document": True,
             })
 
@@ -987,8 +1002,7 @@ async def get_my_record_detail(
             },
             "recorded_at": d.uploaded_at.isoformat() if d.uploaded_at else None,
             "provenance": {
-                "source": "patient_uploaded",
-                "source_display": "Imported by you from an external report",
+                **_document_origin(d.id in await _patient_import_ids(db, pid_uuid, [d])),
                 "source_document_id": str(d.id),
                 "has_source_document": True,
             },
@@ -1013,28 +1027,15 @@ async def get_my_prescriptions(
     _apply_no_store_headers(response)
     pid_uuid = _parse_uuid(patient_id)
     bounded_limit = max(1, min(int(limit), 50))
-    cursor_dt, cursor_id = _decode_keyset_cursor(cursor)
-
-    stmt = select(Medication).where(Medication.patient_id == pid_uuid)
-    if cursor_dt:
-        stmt = stmt.where(Medication.prescribed_at <= cursor_dt)
-    stmt = stmt.order_by(Medication.prescribed_at.desc(), Medication.id.desc()).limit(bounded_limit + 1)
-    res = await db.execute(stmt)
-    med_rows = res.scalars().all()
-    if cursor_dt and cursor_id:
-        med_rows = [
-            m for m in med_rows
-            if (m.prescribed_at < cursor_dt or (m.prescribed_at == cursor_dt and str(m.id) < cursor_id))
-        ]
-    page = med_rows[:bounded_limit]
-    next_cursor = (
-        _encode_keyset_cursor(page[-1].prescribed_at, page[-1].id)
-        if len(med_rows) > bounded_limit and page
-        else None
+    position = _page_position(cursor)
+    stmt = _window(
+        select(Medication).where(Medication.patient_id == pid_uuid),
+        Medication.prescribed_at, Medication.id, position, bounded_limit, "medication",
     )
-
+    med_rows = (await db.execute(stmt)).scalars().all()
     prescriptions = [
         {
+            "_stream": "medication",
             "prescription_id": str(m.id),
             "medication_name": m.name,
             "strength": m.strength,
@@ -1047,7 +1048,7 @@ async def get_my_prescriptions(
             "has_source_document": m.source_document_id is not None,
             "source_document_id": str(m.source_document_id) if m.source_document_id else None,
         }
-        for m in page
+        for m in med_rows
     ]
 
     if include_external:
@@ -1055,25 +1056,28 @@ async def get_my_prescriptions(
             DocumentReference.patient_id == pid_uuid,
             func.lower(DocumentReference.document_type).in_(["prescription", "rx", "medication"]),
         )
-        if cursor_dt:
-            stmt_ext = stmt_ext.where(DocumentReference.uploaded_at <= cursor_dt)
-        stmt_ext = stmt_ext.order_by(DocumentReference.uploaded_at.desc(), DocumentReference.id.desc()).limit(bounded_limit)
-        res_ext = await db.execute(stmt_ext)
-        seen_doc_ids = {str(m.source_document_id) for m in page if m.source_document_id}
-        for doc in res_ext.scalars().all():
-            if not hasattr(doc, "document_type"):
-                continue
-            if str(doc.id) in seen_doc_ids:
-                continue
+        # Deduplicate against the entire patient history, not only this page.
+        represented = select(Medication.id).where(
+            Medication.patient_id == pid_uuid,
+            Medication.source_document_id == DocumentReference.id,
+        ).exists()
+        stmt_ext = _window(
+            stmt_ext.where(~represented), DocumentReference.uploaded_at,
+            DocumentReference.id, position, bounded_limit, "document",
+        )
+        documents = (await db.execute(stmt_ext)).scalars().all()
+        imported = await _patient_import_ids(db, pid_uuid, documents)
+        for doc in documents:
+            patient_upload = doc.id in imported
             doc_type_str = (doc.document_type or "Prescription").replace("_", " ").title()
             prescriptions.append({
+                "_stream": "document",
                 "prescription_id": str(doc.id),
                 "medication_name": f"External Prescription ({doc_type_str})",
                 "strength": "See Document",
                 "frequency": "See Document",
                 "prescribed_at": doc.uploaded_at.isoformat() if getattr(doc, "uploaded_at", None) else None,
-                "source": "patient_uploaded",
-                "source_display": "Imported by you from an external report",
+                **_document_origin(patient_upload),
                 "risk_level": "MEDIUM_RISK",
                 "confidence": None,
                 "has_source_document": True,
@@ -1081,6 +1085,9 @@ async def get_my_prescriptions(
                 "is_external_document": True,
             })
 
+    prescriptions, next_cursor = _merged_page(
+        prescriptions, bounded_limit, "prescribed_at", "prescription_id"
+    )
     return {
         "patient_id": patient_id,
         "prescriptions": prescriptions,
@@ -1101,7 +1108,7 @@ async def get_my_reports(
     _apply_no_store_headers(response)
     pid_uuid = _parse_uuid(patient_id)
     bounded_limit = max(1, min(int(limit), 50))
-    cursor_dt, cursor_id = _decode_keyset_cursor(cursor)
+    position = _page_position(cursor)
 
     stmt = select(DocumentReference).where(DocumentReference.patient_id == pid_uuid)
     if document_type and document_type.strip().lower() != "all":
@@ -1117,16 +1124,10 @@ async def get_my_reports(
         else:
             stmt = stmt.where(func.lower(DocumentReference.document_type) == dt_filter)
 
-    if cursor_dt:
-        stmt = stmt.where(DocumentReference.uploaded_at <= cursor_dt)
-    stmt = stmt.order_by(DocumentReference.uploaded_at.desc(), DocumentReference.id.desc()).limit(bounded_limit + 1)
-    res = await db.execute(stmt)
-    doc_rows = res.scalars().all()
-    if cursor_dt and cursor_id:
-        doc_rows = [
-            d for d in doc_rows
-            if (d.uploaded_at < cursor_dt or (d.uploaded_at == cursor_dt and str(d.id) < cursor_id))
-        ]
+    stmt = _window(
+        stmt, DocumentReference.uploaded_at, DocumentReference.id, position, bounded_limit
+    )
+    doc_rows = (await db.execute(stmt)).scalars().all()
     page = doc_rows[:bounded_limit]
     next_cursor = (
         _encode_keyset_cursor(page[-1].uploaded_at, page[-1].id)
@@ -1134,14 +1135,14 @@ async def get_my_reports(
         else None
     )
 
+    imported = await _patient_import_ids(db, pid_uuid, page)
     reports = [
         {
             "report_id": str(d.id),
             "report_title": f"Medical Report ({d.document_type.replace('_', ' ').title()})",
             "document_type": d.document_type,
             "uploaded_at": d.uploaded_at.isoformat() if d.uploaded_at else None,
-            "source": "patient_uploaded",
-            "source_display": "Imported by you from an external report",
+            **_document_origin(d.id in imported),
             "can_view_source": True,
             "category": (
                 "medications"
@@ -1611,6 +1612,16 @@ def _enrich_timeline_provenance(
             ]
             if badge is not None
         ]
+    elif raw_source in {"human_adjudicated", "patient_import", "unknown"}:
+        conf_val = None
+        risk_val = risk_level
+        source_display, rev_val = {
+            "human_adjudicated": ("Human-reviewed document observation", "Human reviewed"),
+            "patient_import": ("Patient-imported external report", "Patient reviewed"),
+            "unknown": ("Document origin not established", None),
+        }[raw_source]
+        source_detail = source_display
+        badges = []
     elif raw_source == "patient_uploaded":
         conf_val = None
         risk_val = str(risk_level) if risk_level else None
@@ -1666,155 +1677,74 @@ def _enrich_timeline_provenance(
 async def _fetch_and_merge_timeline(
     id_str: str, db: AsyncSession, limit: int = 50
 ) -> list[dict[str, Any]]:
-    pid_uuid = _parse_uuid(id_str)
-    events: list[dict[str, Any]] = []
-
-    stmt_te = (
-        select(TimelineEvent)
-        .where(TimelineEvent.patient_id == pid_uuid)
-        .order_by(TimelineEvent.occurred_at.desc())
-        .limit(limit)
+    """Compatibility helper for callers that only request the first page."""
+    events, _ = await _fetch_patient_longitudinal_timeline(
+        id_str, db, limit=limit, provider_view=True
     )
-    res_te = await db.execute(stmt_te)
-    for te in res_te.scalars().all():
-        if te.occurred_at is None:
+    return events
+
+
+_RX_KINDS = ("prescription", "medication", "rx")
+_LAB_KINDS = ("lab_report", "lab", "pathology", "blood_work", "diagnostic_lab")
+
+
+def _document_origin(imported: bool) -> dict[str, str]:
+    if imported:
+        return {
+            "source": "patient_uploaded",
+            "source_display": "Imported by you from an external report",
+        }
+    return {"source": "unknown", "source_display": "Document origin not established"}
+
+
+async def _patient_import_ids(
+    db: AsyncSession, patient_id: uuid.UUID, documents
+) -> set[uuid.UUID]:
+    """Only an owned, finalized import establishes patient authorship."""
+    ids = [doc.id for doc in documents]
+    if not ids:
+        return set()
+    result = await db.execute(
+        select(PatientExternalRecordImport.final_record_id).where(
+            PatientExternalRecordImport.patient_id == patient_id,
+            PatientExternalRecordImport.final_record_id.in_(ids),
+            PatientExternalRecordImport.final_record_type == "DOCUMENT_REFERENCE",
+            PatientExternalRecordImport.status == "COMPLETED",
+        )
+    )
+    return set(result.scalars().all())
+
+
+def _unrepresented_events(patient_id: uuid.UUID, category: str | None):
+    """Suppress only markers linked to a typed record for this patient.
+
+    Filter before LIMIT, including when the linked row is on another page.
+    Timestamp equality alone is never proof that two observations are the same.
+    """
+    kind = func.upper(TimelineEvent.event_type)
+    groups = {
+        "vitals": ("VITALS", "VITAL_HUMAN_ADJUDICATED"),
+        "medications": ("MEDICATION",),
+        "labs": ("LAB_RESULT", "LAB", "LAB_HUMAN_ADJUDICATED"),
+        "documents": ("DOCUMENT", "EXTRACTED_DATA_INGESTED"),
+        "allergies": ("ALLERGY",),
+        "encounters": ("ENCOUNTER",),
+    }
+    stmt = select(TimelineEvent).where(TimelineEvent.patient_id == patient_id)
+    if category:
+        stmt = stmt.where(kind.in_(groups[category]))
+    for model, group in (
+        (Vitals, "vitals"), (Medication, "medications"),
+        (LabResult, "labs"), (DocumentReference, "documents"),
+    ):
+        if category and group != category:
             continue
-        dt_str = te.occurred_at.isoformat()
-        events.append(
-            _enrich_timeline_provenance(
-                str(te.id), te.event_type, te.event_type, te.summary, dt_str, te.source
-            )
-        )
-
-    stmt_v = (
-        select(Vitals)
-        .where(Vitals.patient_id == pid_uuid)
-        .order_by(Vitals.recorded_at.desc())
-        .limit(limit)
-    )
-    res_v = await db.execute(stmt_v)
-    vitals_all = res_v.scalars().all()
-
-    v_enc_ids = [v.encounter_id for v in vitals_all if v.encounter_id is not None]
-    enc_hosp_map: dict[uuid.UUID, str | None] = {}
-    if v_enc_ids:
-        stmt_encs = (
-            select(ClinicalEncounter.encounter_id, HospitalRegistry.display_name)
-            .outerjoin(HospitalRegistry, ClinicalEncounter.hospital_id == HospitalRegistry.id)
-            .where(
-                ClinicalEncounter.encounter_id.in_(v_enc_ids),
-                ClinicalEncounter.patient_id == pid_uuid,
-            )
-        )
-        res_encs = await db.execute(stmt_encs)
-        enc_hosp_map = {row[0]: row[1] for row in res_encs.all()}
-
-    for v in vitals_all:
-        if v.recorded_at is None:
-            continue
-        dt_str = v.recorded_at.isoformat()
-        if v.encounter_id and v.encounter_id in enc_hosp_map:
-            v_src = "clinician_recorded"
-            h_nm = enc_hosp_map[v.encounter_id]
-        else:
-            v_src = v.source
-            h_nm = None
-        events.append(
-            _enrich_timeline_provenance(
-                str(v.id),
-                "VITALS",
-                f"Vitals Recorded ({v.type})",
-                f"{v.type}: {v.value} {v.unit}",
-                dt_str,
-                v_src,
-                v.confidence,
-                v.risk_level,
-                hospital_name=h_nm,
-            )
-        )
-
-    stmt_m = (
-        select(Medication)
-        .where(Medication.patient_id == pid_uuid)
-        .order_by(Medication.prescribed_at.desc())
-        .limit(limit)
-    )
-    res_m = await db.execute(stmt_m)
-    for m in res_m.scalars().all():
-        if m.prescribed_at is None:
-            continue
-        dt_str = m.prescribed_at.isoformat()
-        events.append(
-            _enrich_timeline_provenance(
-                str(m.id),
-                "MEDICATION",
-                f"Medication Prescribed ({m.name})",
-                f"{m.name} {m.strength} ({m.frequency})",
-                dt_str,
-                m.source,
-                m.confidence,
-                m.risk_level,
-            )
-        )
-
-    stmt_l = (
-        select(LabResult)
-        .where(LabResult.patient_id == pid_uuid)
-        .order_by(LabResult.recorded_at.desc())
-        .limit(limit)
-    )
-    res_l = await db.execute(stmt_l)
-    for lab in res_l.scalars().all():
-        if lab.recorded_at is None:
-            continue
-        dt_str = lab.recorded_at.isoformat()
-        events.append(
-            _enrich_timeline_provenance(
-                str(lab.id),
-                "LAB_RESULT",
-                f"Lab Result ({lab.test_name})",
-                f"{lab.test_name}: {lab.value} {lab.unit}",
-                dt_str,
-                lab.source,
-                lab.confidence,
-                lab.risk_level,
-            )
-        )
-
-    stmt_d = (
-        select(DocumentReference)
-        .where(DocumentReference.patient_id == pid_uuid)
-        .order_by(DocumentReference.uploaded_at.desc())
-        .limit(limit)
-    )
-    res_d = await db.execute(stmt_d)
-    for d in res_d.scalars().all():
-        if d.uploaded_at is None:
-            continue
-        dt_str = d.uploaded_at.isoformat()
-        events.append(
-            _enrich_timeline_provenance(
-                str(d.id),
-                "DOCUMENT",
-                f"Document Uploaded ({d.document_type})",
-                f"Uploaded clinical document: {d.document_type}",
-                dt_str,
-                "manual",
-            )
-        )
-
-    seen = set()
-    deduped = []
-    for e in events:
-        if e["event_id"] not in seen:
-            seen.add(e["event_id"])
-            deduped.append(e)
-
-    deduped.sort(
-        key=lambda x: str(x.get("occurred_at", x.get("event_date", ""))), reverse=True
-    )
-
-    return deduped[:limit]
+        linked = select(model.id).where(
+            model.patient_id == patient_id, model.id == TimelineEvent.event_ref_id
+        ).exists()
+        marker_types = ("DOCUMENT",) if group == "documents" else groups[group]
+        stmt = stmt.where(~(kind.in_(marker_types) & linked))
+    return stmt
 
 
 async def _fetch_patient_longitudinal_timeline(
@@ -1823,10 +1753,11 @@ async def _fetch_patient_longitudinal_timeline(
     limit: int = 20,
     cursor: str | None = None,
     category: str | None = None,
+    provider_view: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None]:
     pid_uuid = _parse_uuid(id_str)
     bounded_limit = max(1, min(int(limit), 50))
-    cursor_dt, cursor_id = _decode_keyset_cursor(cursor)
+    position = _page_position(cursor)
 
     cat_norm = category.strip().lower() if category else None
     valid_categories = {
@@ -1852,23 +1783,29 @@ async def _fetch_patient_longitudinal_timeline(
             },
         )
 
-    include_all = cat_norm is None or cat_norm == "all"
+    include_all = not cat_norm or cat_norm == "all"
     include_vitals = include_all or cat_norm == "vitals"
     include_meds = include_all or cat_norm in {"medication", "medications"}
     include_labs = include_all or cat_norm in {"lab_result", "labs"}
     include_docs = include_all or cat_norm in {"document", "documents"}
     include_allergies = include_all or cat_norm in {"allergy", "allergies"}
 
-    fetch_limit = bounded_limit + 15
     candidates: list[dict[str, Any]] = []
-    seen_entity_keys: set[str] = set()
+
+    def add(stream: str, item: dict[str, Any]) -> None:
+        if provider_view:
+            # Do not add patient detail navigation or underlying record IDs.
+            item["record_id"] = None
+            item["category"] = None
+        item["_stream"] = stream
+        candidates.append(item)
 
     # 1. Vitals
     if include_vitals:
         stmt_v = select(Vitals).where(Vitals.patient_id == pid_uuid)
-        if cursor_dt:
-            stmt_v = stmt_v.where(Vitals.recorded_at <= cursor_dt)
-        stmt_v = stmt_v.order_by(Vitals.recorded_at.desc(), Vitals.id.desc()).limit(fetch_limit)
+        stmt_v = _window(
+            stmt_v, Vitals.recorded_at, Vitals.id, position, bounded_limit, "vital"
+        )
         res_v = await db.execute(stmt_v)
         vitals_page = res_v.scalars().all()
 
@@ -1891,8 +1828,6 @@ async def _fetch_patient_longitudinal_timeline(
             if v.recorded_at is None:
                 continue
             dt_str = v.recorded_at.isoformat()
-            seen_entity_keys.add(f"vitals:{str(v.id)}")
-            seen_entity_keys.add(f"vitals_dt:{dt_str}")
 
             if v.encounter_id and v.encounter_id in encounter_hospital_map:
                 v_source = "clinician_recorded"
@@ -1901,7 +1836,8 @@ async def _fetch_patient_longitudinal_timeline(
                 v_source = v.source
                 h_name = None
 
-            candidates.append(
+            add(
+                "vital",
                 _enrich_timeline_provenance(
                     str(v.id),
                     "VITALS",
@@ -1920,17 +1856,16 @@ async def _fetch_patient_longitudinal_timeline(
     # 2. Medications
     if include_meds:
         stmt_m = select(Medication).where(Medication.patient_id == pid_uuid)
-        if cursor_dt:
-            stmt_m = stmt_m.where(Medication.prescribed_at <= cursor_dt)
-        stmt_m = stmt_m.order_by(Medication.prescribed_at.desc(), Medication.id.desc()).limit(fetch_limit)
+        stmt_m = _window(
+            stmt_m, Medication.prescribed_at, Medication.id, position, bounded_limit, "medication"
+        )
         res_m = await db.execute(stmt_m)
         for m in res_m.scalars().all():
             if m.prescribed_at is None:
                 continue
             dt_str = m.prescribed_at.isoformat()
-            seen_entity_keys.add(f"medication:{str(m.id)}")
-            seen_entity_keys.add(f"medication_dt:{dt_str}")
-            candidates.append(
+            add(
+                "medication",
                 _enrich_timeline_provenance(
                     str(m.id),
                     "MEDICATION",
@@ -1948,20 +1883,19 @@ async def _fetch_patient_longitudinal_timeline(
     # 3. Lab Results
     if include_labs:
         stmt_l = select(LabResult).where(LabResult.patient_id == pid_uuid)
-        if cursor_dt:
-            stmt_l = stmt_l.where(LabResult.recorded_at <= cursor_dt)
-        stmt_l = stmt_l.order_by(LabResult.recorded_at.desc(), LabResult.id.desc()).limit(fetch_limit)
+        stmt_l = _window(
+            stmt_l, LabResult.recorded_at, LabResult.id, position, bounded_limit, "lab"
+        )
         res_l = await db.execute(stmt_l)
         for lab in res_l.scalars().all():
             if lab.recorded_at is None:
                 continue
             dt_str = lab.recorded_at.isoformat()
-            seen_entity_keys.add(f"lab:{str(lab.id)}")
-            seen_entity_keys.add(f"lab_dt:{dt_str}")
             summary_text = f"{lab.test_name}: {lab.value} {lab.unit}"
             if lab.is_abnormal:
                 summary_text += " [ABNORMAL]"
-            candidates.append(
+            add(
+                "lab",
                 _enrich_timeline_provenance(
                     str(lab.id),
                     "LAB_RESULT",
@@ -1979,17 +1913,22 @@ async def _fetch_patient_longitudinal_timeline(
     # 4. Documents & External Records
     if include_docs or include_meds or include_labs:
         stmt_d = select(DocumentReference).where(DocumentReference.patient_id == pid_uuid)
-        if cursor_dt:
-            stmt_d = stmt_d.where(DocumentReference.uploaded_at <= cursor_dt)
-        stmt_d = stmt_d.order_by(DocumentReference.uploaded_at.desc(), DocumentReference.id.desc()).limit(fetch_limit)
-        res_d = await db.execute(stmt_d)
-        for d in res_d.scalars().all():
+        kind = func.lower(func.trim(DocumentReference.document_type))
+        if not include_docs:
+            stmt_d = stmt_d.where(kind.in_(_RX_KINDS if include_meds else _LAB_KINDS))
+        stmt_d = _window(
+            stmt_d, DocumentReference.uploaded_at, DocumentReference.id,
+            position, bounded_limit, "document",
+        )
+        documents = (await db.execute(stmt_d)).scalars().all()
+        imported = await _patient_import_ids(db, pid_uuid, documents)
+        for d in documents:
             if d.uploaded_at is None:
                 continue
             dt_str = d.uploaded_at.isoformat()
             doc_type_lower = (d.document_type or "").strip().lower()
-            is_prescription_doc = doc_type_lower in {"prescription", "medication", "rx"}
-            is_lab_doc = doc_type_lower in {"lab_report", "lab", "pathology", "blood_work", "diagnostic_lab"}
+            is_prescription_doc = doc_type_lower in _RX_KINDS
+            is_lab_doc = doc_type_lower in _LAB_KINDS
 
             assigned_category = "documents"
             if is_prescription_doc:
@@ -2005,8 +1944,9 @@ async def _fetch_patient_longitudinal_timeline(
                 elif assigned_category == "documents" and not include_docs:
                     continue
 
-            seen_entity_keys.add(f"document:{str(d.id)}")
-            seen_entity_keys.add(f"document_dt:{dt_str}")
+            origin = "unknown"
+            if d.id in imported:
+                origin = "patient_import" if provider_view else "patient_uploaded"
 
             doc_type_clean = (d.document_type or "Document").replace("_", " ").title()
             event_title = f"Document Uploaded ({doc_type_clean})"
@@ -2018,58 +1958,47 @@ async def _fetch_patient_longitudinal_timeline(
                 event_title = f"Diagnostic Lab Report ({doc_type_clean})"
                 event_summary = f"Uploaded laboratory evaluation: {d.document_type}"
 
-            candidates.append(
+            add(
+                "document",
                 _enrich_timeline_provenance(
                     str(d.id),
                     "DOCUMENT",
                     event_title,
                     event_summary,
                     dt_str,
-                    "patient_uploaded",
+                    origin,
                     record_id=str(d.id),
                     category=assigned_category if (not include_docs or include_all) else "documents",
                 )
             )
 
     # 5. Timeline Events
-    stmt_te = select(TimelineEvent).where(TimelineEvent.patient_id == pid_uuid)
-    if cursor_dt:
-        stmt_te = stmt_te.where(TimelineEvent.occurred_at <= cursor_dt)
-    stmt_te = stmt_te.order_by(TimelineEvent.occurred_at.desc(), TimelineEvent.id.desc()).limit(fetch_limit)
+    group = None
+    if not include_all:
+        if include_vitals:
+            group = "vitals"
+        elif include_meds:
+            group = "medications"
+        elif include_labs:
+            group = "labs"
+        elif include_docs:
+            group = "documents"
+        elif include_allergies:
+            group = "allergies"
+        else:
+            group = "encounters"
+    stmt_te = _window(
+        _unrepresented_events(pid_uuid, group), TimelineEvent.occurred_at,
+        TimelineEvent.id, position, bounded_limit, "event",
+    )
     res_te = await db.execute(stmt_te)
     for te in res_te.scalars().all():
         if te.occurred_at is None:
             continue
         dt_str = te.occurred_at.isoformat()
 
-        # Check deduplication against existing typed records
         ref_id_str = str(te.event_ref_id) if te.event_ref_id else None
-        if ref_id_str:
-            if (
-                f"vitals:{ref_id_str}" in seen_entity_keys
-                or f"medication:{ref_id_str}" in seen_entity_keys
-                or f"lab:{ref_id_str}" in seen_entity_keys
-                or f"document:{ref_id_str}" in seen_entity_keys
-            ):
-                continue
-
         te_type_upper = te.event_type.upper()
-        if not include_all:
-            if include_vitals and te_type_upper != "VITALS":
-                continue
-            if include_meds and te_type_upper != "MEDICATION":
-                continue
-            if include_labs and te_type_upper not in {"LAB_RESULT", "LAB"}:
-                continue
-            if include_docs and te_type_upper not in {"DOCUMENT", "EXTRACTED_DATA_INGESTED"}:
-                continue
-            if include_allergies and te_type_upper != "ALLERGY":
-                continue
-
-        type_prefix = te_type_upper.lower()
-        if f"{type_prefix}_dt:{dt_str}" in seen_entity_keys:
-            continue
-
         category_label = "general"
         if te_type_upper == "VITALS":
             category_label = "vitals"
@@ -2086,7 +2015,8 @@ async def _fetch_patient_longitudinal_timeline(
         if te.event_type == "EXTRACTED_DATA_INGESTED":
             title = "Clinical Document Ingested"
 
-        candidates.append(
+        add(
+            "event",
             _enrich_timeline_provenance(
                 str(te.id),
                 te.event_type,
@@ -2099,39 +2029,16 @@ async def _fetch_patient_longitudinal_timeline(
             )
         )
 
-    # Sort deterministically
-    candidates.sort(
-        key=lambda x: (str(x.get("occurred_at", "")), str(x.get("event_id", ""))),
-        reverse=True,
-    )
-
-    # Keyset filter by cursor
-    if cursor_dt and cursor_id:
-        cursor_dt_str = cursor_dt.isoformat()
-        candidates = [
-            c
-            for c in candidates
-            if (str(c.get("occurred_at", "")), str(c.get("event_id", "")))
-            < (cursor_dt_str, cursor_id)
-        ]
-
-    if len(candidates) > bounded_limit:
-        page = candidates[:bounded_limit]
-        next_cursor = _encode_keyset_cursor(
-            page[-1]["occurred_at"], page[-1]["event_id"]
-        )
-    else:
-        page = candidates
-        next_cursor = None
-
-    return page, next_cursor
+    return _merged_page(candidates, bounded_limit, "occurred_at", "event_id")
 
 
 @router.get("/api/v2/patient/{id}/timeline", status_code=status.HTTP_200_OK)
 async def get_patient_timeline(
     id: str,
+    response: Response,
     limit: int = 20,
     cursor: str | None = None,
+    page_cursor: str | None = Header(default=None, alias="X-Page-Cursor", max_length=512),
     provider: ProviderContext = Depends(
         require_clinical_capability(ClinicalCapability.RECORD_READ)
     ),
@@ -2139,11 +2046,17 @@ async def get_patient_timeline(
     db: AsyncSession = Depends(get_db_session),
 ):
     """Retrieve chronological clinical timeline events."""
-    events = await _fetch_and_merge_timeline(id, db, limit=limit)
+    _apply_no_store_headers(response)
+    if cursor is not None and page_cursor is not None and cursor != page_cursor:
+        raise HTTPException(422, detail={"error_code": "INVALID_CURSOR"})
+    events, next_cursor = await _fetch_patient_longitudinal_timeline(
+        id, db, limit=limit, cursor=page_cursor if page_cursor is not None else cursor,
+        provider_view=True,
+    )
     return {
         "patient_id": id,
         "events": events,
-        "next_cursor": None,
+        "next_cursor": next_cursor,
     }
 
 
