@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 import pytest_asyncio
-from fastapi import Response
+from fastapi import HTTPException, Response
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
@@ -162,3 +162,26 @@ async def test_filter_runs_before_limit_and_ties_cross_tables(history_db):
     rows = await collect(records.get_my_timeline, "events", size=1, **args)
     assert len(rows) == 57
     assert [e["event_type"] for e in rows[-2:]] == ["ALLERGY", "DOCUMENT"]
+
+
+async def test_doctor_cursor_header_matches_query_and_rejects_conflicts(history_db):
+    pid = uuid.uuid4()
+    history_db.add_all([document(pid, AT), document(pid, AT)])
+    await history_db.flush()
+
+    async def read(header=None, query=None):
+        return await records.get_patient_timeline(
+            id=str(pid), response=Response(), db=history_db,
+            limit=1, cursor=query, page_cursor=header,
+        )
+
+    first = await read()
+    cursor = first["next_cursor"]
+    assert cursor
+    older = await read(header=cursor)
+    assert older == await read(query=cursor)
+    assert older["next_cursor"] is None
+    assert older["events"][0]["event_id"] != first["events"][0]["event_id"]
+    with pytest.raises(HTTPException) as conflict:
+        await read(header=cursor, query="different")
+    assert conflict.value.status_code == 422

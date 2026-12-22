@@ -597,3 +597,40 @@ def test_reports_filtering_by_document_type(
     finally:
         app.dependency_overrides.pop(get_db_session, None)
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("ai_extracted", "ai_extracted"),
+        ("human_adjudicated", "human_adjudicated"),
+        ("patient_uploaded", "patient_import"),
+        ("manual", "clinician_recorded"),
+    ],
+)
+async def test_doctor_timeline_preserves_origin_despite_encounter(patient_uuid, source, expected):
+    encounter_id = uuid.uuid4()
+    vital = Vitals(
+        id=uuid.uuid4(), patient_id=patient_uuid, encounter_id=encounter_id,
+        type="HR", value="72", unit="bpm", recorded_at=datetime.now(timezone.utc),
+        source=source, confidence=0.91, risk_level="LOW_RISK", source_document_id=uuid.uuid4(),
+    )
+    vitals, encounters, markers = MagicMock(), MagicMock(), MagicMock()
+    vitals.scalars.return_value.all.return_value = [vital]
+    encounters.all.return_value = [(encounter_id, "Synthetic hospital")]
+    markers.scalars.return_value.all.return_value = []
+    db = AsyncMock()
+    db.execute.side_effect = [vitals, encounters, markers]
+
+    events, cursor = await _fetch_patient_longitudinal_timeline(
+        str(patient_uuid), db, category="vitals", provider_view=True
+    )
+
+    assert cursor is None
+    [event] = events
+    assert event["source"] == expected
+    assert "Imported by you" not in str(event)
+    assert event["review_status"] == ("Human reviewed" if source == "human_adjudicated" else None)
+    if source == "ai_extracted":
+        assert event["confidence"] == 0.91
+        assert "Clinician recorded" not in str(event)

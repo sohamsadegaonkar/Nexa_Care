@@ -640,6 +640,24 @@ async def get_my_records_overview(
     }
 
 
+def _vital_origin(
+    source: str, linked: bool, hospital: str | None
+) -> tuple[str, str]:
+    """An encounter is context, never evidence of document verification."""
+    if source == "clinician_recorded" or (source == "manual" and linked):
+        label = f"Clinician recorded at {hospital}" if hospital else "Clinician recorded"
+        return "clinician_recorded", label
+    labels = {
+        "manual": "Manual entry",
+        "ai_extracted": "Document Extracted",
+        "human_adjudicated": "Human-reviewed document observation",
+        "patient_uploaded": "Imported by you from an external report",
+    }
+    if source in labels:
+        return source, labels[source]
+    return "unknown", "Observation origin not established"
+
+
 @router.get("/api/v2/patient/me/records/{category}", status_code=status.HTTP_200_OK)
 async def get_my_records_by_category(
     category: str,
@@ -736,23 +754,10 @@ async def get_my_records_by_category(
             encounter_hospital_map = {row[0]: row[1] for row in res_encs.all()}
 
         for v in page:
-            if v.encounter_id and v.encounter_id in encounter_hospital_map:
-                h_name = encounter_hospital_map[v.encounter_id]
-                v_source = "clinician_recorded"
-                v_source_display = f"Clinician recorded at {h_name}" if h_name else "Clinician recorded"
-                v_hosp = h_name
-            elif v.source == "ai_extracted":
-                v_source = "ai_extracted"
-                v_source_display = "Document Extracted"
-                v_hosp = None
-            elif v.source == "patient_uploaded":
-                v_source = "patient_uploaded"
-                v_source_display = "Imported by you from an external report"
-                v_hosp = None
-            else:
-                v_source = "manual"
-                v_source_display = "Manual entry"
-                v_hosp = None
+            v_hosp = encounter_hospital_map.get(v.encounter_id)
+            v_source, v_source_display = _vital_origin(
+                v.source, v.encounter_id in encounter_hospital_map, v_hosp
+            )
 
             records.append({
                 "record_id": str(v.id),
@@ -900,6 +905,7 @@ async def get_my_record_detail(
 
         hospital_name: str | None = None
         encounter_recorded_at: str | None = None
+        enc_row = None
         if v.encounter_id:
             stmt_enc = (
                 select(ClinicalEncounter, HospitalRegistry.display_name)
@@ -918,18 +924,9 @@ async def get_my_record_detail(
                 if enc_obj and enc_obj.created_at:
                     encounter_recorded_at = enc_obj.created_at.isoformat()
 
-        if hospital_name or encounter_recorded_at or (v.encounter_id and enc_row):
-            source_key = "clinician_recorded"
-            source_display = f"Clinician recorded at {hospital_name}" if hospital_name else "Clinician recorded"
-        elif v.source == "ai_extracted":
-            source_key = "ai_extracted"
-            source_display = "Document Extracted"
-        elif v.source == "patient_uploaded":
-            source_key = "patient_uploaded"
-            source_display = "Imported by you from an external report"
-        else:
-            source_key = "manual"
-            source_display = "Manual entry"
+        source_key, source_display = _vital_origin(
+            v.source, enc_row is not None, hospital_name
+        )
 
         return {
             "record_id": str(v.id),
@@ -1617,8 +1614,11 @@ def _enrich_timeline_provenance(
         risk_val = risk_level
         source_display, rev_val = {
             "human_adjudicated": ("Human-reviewed document observation", "Human reviewed"),
-            "patient_import": ("Patient-imported external report", "Patient reviewed"),
-            "unknown": ("Document origin not established", None),
+            "patient_import": ("Patient-imported external report", None),
+            "unknown": (
+                "Document origin not established" if event_type == "DOCUMENT"
+                else "Observation origin not established", None,
+            ),
         }[raw_source]
         source_detail = source_display
         badges = []
@@ -1639,7 +1639,7 @@ def _enrich_timeline_provenance(
         source_detail = (
             f"Clinical encounter at {hname}" if hname else "Clinical encounter"
         )
-        rev_val = "Clinician verified"
+        rev_val = None
         badges = ["Clinician recorded"] + ([hname] if hname else [])
     else:
         conf_val = None
@@ -1792,6 +1792,11 @@ async def _fetch_patient_longitudinal_timeline(
 
     candidates: list[dict[str, Any]] = []
 
+    def source_for_view(source: str) -> str:
+        if provider_view and source == "patient_uploaded":
+            return "patient_import"
+        return source
+
     def add(stream: str, item: dict[str, Any]) -> None:
         if provider_view:
             # Do not add patient detail navigation or underlying record IDs.
@@ -1829,12 +1834,10 @@ async def _fetch_patient_longitudinal_timeline(
                 continue
             dt_str = v.recorded_at.isoformat()
 
-            if v.encounter_id and v.encounter_id in encounter_hospital_map:
-                v_source = "clinician_recorded"
-                h_name = encounter_hospital_map[v.encounter_id]
-            else:
-                v_source = v.source
-                h_name = None
+            h_name = encounter_hospital_map.get(v.encounter_id)
+            v_source, _ = _vital_origin(
+                v.source, v.encounter_id in encounter_hospital_map, h_name
+            )
 
             add(
                 "vital",
@@ -1844,7 +1847,7 @@ async def _fetch_patient_longitudinal_timeline(
                     f"Vitals Recorded ({v.type})",
                     f"{v.type}: {v.value} {v.unit}",
                     dt_str,
-                    v_source,
+                    source_for_view(v_source),
                     v.confidence,
                     v.risk_level,
                     record_id=str(v.id),
@@ -1872,7 +1875,7 @@ async def _fetch_patient_longitudinal_timeline(
                     f"Medication Prescribed ({m.name})",
                     f"{m.name} {m.strength} ({m.frequency})",
                     dt_str,
-                    m.source,
+                    source_for_view(m.source),
                     m.confidence,
                     m.risk_level,
                     record_id=str(m.id),
@@ -1902,7 +1905,7 @@ async def _fetch_patient_longitudinal_timeline(
                     f"Lab Result ({lab.test_name})",
                     summary_text,
                     dt_str,
-                    lab.source,
+                    source_for_view(lab.source),
                     lab.confidence,
                     lab.risk_level,
                     record_id=str(lab.id),
@@ -1946,7 +1949,7 @@ async def _fetch_patient_longitudinal_timeline(
 
             origin = "unknown"
             if d.id in imported:
-                origin = "patient_import" if provider_view else "patient_uploaded"
+                origin = source_for_view("patient_uploaded")
 
             doc_type_clean = (d.document_type or "Document").replace("_", " ").title()
             event_title = f"Document Uploaded ({doc_type_clean})"
@@ -2023,7 +2026,7 @@ async def _fetch_patient_longitudinal_timeline(
                 title,
                 te.summary,
                 dt_str,
-                te.source,
+                source_for_view(te.source),
                 record_id=ref_id_str,
                 category=category_label,
             )
