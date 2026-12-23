@@ -44,7 +44,7 @@ describe('PatientLongitudinalRecords UX Suite', () => {
   })
 
   describe('PatientHealthHome', () => {
-    it('renders health summary with active medications and honest allergy label', async () => {
+    it('renders legacy medication rows as history and honest allergy label', async () => {
       vi.spyOn(NexaApiClient, 'getMyHealthSummary').mockResolvedValue({
         patient_id: 'pat-1',
         counts: {
@@ -95,11 +95,33 @@ describe('PatientLongitudinalRecords UX Suite', () => {
       renderWithTamagui(<PatientHealthHome />)
 
       expect(await screen.findByText('Metformin')).toBeTruthy()
+      expect(screen.getByText('Current medication use is unconfirmed.')).toBeTruthy()
+      expect(screen.queryByText('Active Medications')).toBeNull()
       expect(screen.getByText('500mg • Twice daily')).toBeTruthy()
       expect(screen.getByText('Penicillin')).toBeTruthy()
       expect(screen.getByText('BP')).toBeTruthy()
       expect(screen.getByText('120/80 mmHg')).toBeTruthy()
       expect(screen.getByText('HbA1c')).toBeTruthy()
+    })
+
+    it('renders the new summary fields and every allergy beyond twenty', async () => {
+      vi.spyOn(NexaApiClient, 'getMyHealthSummary').mockResolvedValue({
+        patient_id: 'synthetic', counts: { allergies: 21, medications: 1, vitals: 0, labs: 0, reports: 0 },
+        allergy_highlights: Array.from({ length: 21 }, (_, i) => ({
+          allergen: 'Fixture ' + i, severity: 'severe', risk_level: 'HIGH_RISK', source: 'manual',
+        })),
+        active_medications: [],
+        medication_history: [{
+          name: 'Past entry', strength: '5 mg', frequency: 'daily', source: 'manual',
+          prescribed_at: '2020-01-01', use_status: 'unknown',
+        }],
+        latest_vitals: [], recent_labs: [], recent_reports: [], recent_timeline_events: [],
+        last_updated: null,
+      })
+      renderWithTamagui(<PatientHealthHome />)
+      expect(await screen.findByText('Fixture 20')).toBeTruthy()
+      expect(screen.getByText('Past entry')).toBeTruthy()
+      expect(screen.getByText('5 mg • daily')).toBeTruthy()
     })
 
     it('renders honest "No recorded allergies on file" when empty, never fake "No allergies"', async () => {
@@ -118,7 +140,7 @@ describe('PatientLongitudinalRecords UX Suite', () => {
       renderWithTamagui(<PatientHealthHome />)
 
       expect(await screen.findByText('No recorded allergies on file.')).toBeTruthy()
-      expect(screen.getByText('No active medications recorded on file.')).toBeTruthy()
+      expect(screen.getByText('No medication history recorded.')).toBeTruthy()
     })
 
     it('renders error notice with Retry button and triggers retry on press', async () => {
@@ -596,7 +618,7 @@ describe('PatientLongitudinalRecords UX Suite', () => {
       await waitFor(() => {
         expect(rxSpy).toHaveBeenCalledTimes(2)
       })
-      expect(await screen.findByText('No active or historical medications on file.')).toBeTruthy()
+      expect(await screen.findByText('No medication history recorded.')).toBeTruthy()
     })
 
     it('has exactly one search input surface supporting medication name, strength, and frequency', async () => {

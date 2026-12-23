@@ -367,6 +367,16 @@ export interface PatientSummaryResponse {
     blood_group: string
     allergies: string[]
     chronic_conditions: string[]
+    active_medication_status?: 'unknown'
+    medication_history_has_more?: boolean
+    medication_history?: Array<{
+      name: string
+      dosage: string
+      frequency: string
+      prescribed_at: string | null
+      source: string
+      use_status: 'unknown'
+    }>
     active_medications: Array<{
       name: string
       dosage: string
@@ -427,6 +437,16 @@ export interface PatientHealthSummaryResponse {
     risk_level: string
     source: string
     confidence?: number | null
+  }>
+  active_medication_status?: 'unknown'
+  medication_history_has_more?: boolean
+  medication_history?: Array<{
+    name: string
+    strength: string
+    frequency: string
+    prescribed_at: string | null
+    source: string
+    use_status: 'unknown'
   }>
   active_medications: Array<{
     medication_name: string

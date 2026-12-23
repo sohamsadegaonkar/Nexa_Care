@@ -11,7 +11,9 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.api.v2 import patient_record_routes as records
-from app.models.patient_records import DocumentReference, Medication, TimelineEvent, Vitals
+from app.models.patient_records import Allergy, DocumentReference, Medication, TimelineEvent, Vitals
+from app.security.clinical_categories import ClinicalCategory
+from app.services.emergency_summary_service import build_emergency_summary
 
 pytestmark = [pytest.mark.postgres, pytest.mark.asyncio]
 AT = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -185,3 +187,62 @@ async def test_doctor_cursor_header_matches_query_and_rejects_conflicts(history_
     with pytest.raises(HTTPException) as conflict:
         await read(header=cursor, query="different")
     assert conflict.value.status_code == 422
+
+
+@pytest.mark.parametrize("count", [0, 11, 21])
+async def test_summary_allergy_completeness_and_medication_history(history_db, count):
+    pid, other = uuid.uuid4(), uuid.uuid4()
+    allergies = [
+        Allergy(patient_id=pid, allergen=f"Fixture {i:02}", severity="mild")
+        for i in range(count)
+    ]
+    if allergies:
+        allergies[-1].severity = "severe"
+    meds = [
+        Medication(patient_id=pid, name=f"History {i}", strength="fixture",
+                   frequency="fixture", prescribed_at=AT + timedelta(days=i))
+        for i in range(count)
+    ]
+    history_db.add_all([
+        *allergies, *meds,
+        Allergy(patient_id=other, allergen="Unrelated", severity="severe"),
+        Medication(patient_id=other, name="Unrelated", strength="fixture",
+                   frequency="fixture", prescribed_at=AT + timedelta(days=100)),
+    ])
+    await history_db.flush()
+    patient = await records.get_my_summary(
+        response=Response(), patient_id=str(pid), db=history_db
+    )
+    response = Response()
+    doctor = (await records.get_patient_summary(
+        id=str(pid), response=response, capability=None, db=history_db
+    ))["clinical_summary"]
+    assert "no-store" in response.headers["Cache-Control"]
+    assert [a["allergen"] for a in patient["allergy_highlights"]] == [
+        a.allergen for a in allergies
+    ]
+    assert doctor["allergies"] == [f"{a.allergen} ({a.severity})" for a in allergies]
+    assert patient["counts"]["allergies"] == patient["counts"]["medications"] == count
+    assert doctor["current_medications"] == []
+    for summary in (doctor, patient):
+        assert summary["active_medications"] == []
+        assert summary["active_medication_status"] == "unknown"
+        assert summary["medication_history_has_more"] == (count > 10)
+        assert [m["name"] for m in summary["medication_history"]] == [
+            m.name for m in reversed(meds[-10:])
+        ]
+        assert all(m["use_status"] == "unknown" for m in summary["medication_history"])
+
+    emergency = await build_emergency_summary(
+        pid, [ClinicalCategory.ACTIVE_MEDICATIONS], history_db
+    )
+    assert set(emergency.categories) == {"active_medications"}
+    category = emergency.categories["active_medications"]
+    assert category["items"] == [] and category["available"] is False
+    assert category["verification_state"] == "unknown"
+    assert "History" not in str(category)
+    restricted = await build_emergency_summary(pid, [ClinicalCategory.ALLERGIES], history_db)
+    assert set(restricted.categories) == {"allergies"}
+    assert [a["allergen"] for a in restricted.categories["allergies"]["items"]] == [
+        a.allergen for a in allergies
+    ]

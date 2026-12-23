@@ -385,6 +385,27 @@ async def _read_vault_identity(
 # ── Patient Self-View Endpoints ──────────────────────────────────────────────
 
 
+def _summary_allergies(patient_id: uuid.UUID):
+    # Preserve separate observations, including identical displayed names.
+    return (
+        select(Allergy)
+        .where(Allergy.patient_id == patient_id)
+        .order_by(func.lower(Allergy.allergen), Allergy.id)
+    )
+
+
+async def _medication_history_preview(db: AsyncSession, patient_id: uuid.UUID):
+    # Legacy medication rows have no current-use attestation or lifecycle.
+    stmt = (
+        select(Medication)
+        .where(Medication.patient_id == patient_id)
+        .order_by(Medication.prescribed_at.desc(), Medication.id.desc())
+        .limit(11)
+    )
+    rows = (await db.execute(stmt)).scalars().all()
+    return rows[:10], len(rows) > 10
+
+
 @router.get("/api/v2/patient/me/summary", status_code=status.HTTP_200_OK)
 async def get_my_summary(
     response: Response,
@@ -396,7 +417,7 @@ async def get_my_summary(
     pid_uuid = _parse_uuid(patient_id)
 
     # 1. Allergies
-    stmt_a = select(Allergy).where(Allergy.patient_id == pid_uuid).limit(20)
+    stmt_a = _summary_allergies(pid_uuid)
     res_a = await db.execute(stmt_a)
     alg_rows = res_a.scalars().all()
     allergy_highlights = [
@@ -411,16 +432,13 @@ async def get_my_summary(
         for a in alg_rows
     ]
 
-    # 2. Active medications
-    stmt_m = (
-        select(Medication)
-        .where(Medication.patient_id == pid_uuid)
-        .order_by(Medication.prescribed_at.desc())
-        .limit(10)
-    )
-    res_m = await db.execute(stmt_m)
-    med_rows = res_m.scalars().all()
-    active_medications = [
+    # 2. Recent medication history
+    med_rows, more_medications = await _medication_history_preview(db, pid_uuid)
+    medication_count = len(med_rows)
+    if more_medications:
+        count_stmt = select(func.count()).select_from(Medication).where(Medication.patient_id == pid_uuid)
+        medication_count = (await db.execute(count_stmt)).scalar_one()
+    medication_history = [
         {
             "id": str(m.id),
             "name": m.name,
@@ -428,6 +446,7 @@ async def get_my_summary(
             "frequency": m.frequency,
             "prescribed_at": m.prescribed_at.isoformat() if m.prescribed_at else None,
             "source": m.source,
+            "use_status": "unknown",
             "risk_level": m.risk_level,
         }
         for m in med_rows
@@ -506,14 +525,17 @@ async def get_my_summary(
     return {
         "patient_id": patient_id,
         "allergy_highlights": allergy_highlights,
-        "active_medications": active_medications,
+        "active_medications": [],
+        "active_medication_status": "unknown",
+        "medication_history": medication_history,
+        "medication_history_has_more": more_medications,
         "latest_vitals": latest_vitals,
         "recent_labs": recent_labs,
         "recent_reports": recent_reports,
         "recent_timeline_events": recent_events,
         "counts": {
             "allergies": len(alg_rows),
-            "medications": len(med_rows),
+            "medications": medication_count,
             "vitals": len(latest_vitals),
             "labs": len(lab_rows),
             "reports": len(doc_rows),
@@ -603,7 +625,7 @@ async def get_my_records_overview(
         {
             "category": "medications",
             "label": "Medications",
-            "description": "Active and past pharmaceutical prescriptions and doses",
+            "description": "Medication history and recorded doses. Current use is unconfirmed.",
             "count": med_count,
             "last_updated": med_latest,
             "icon": "pill",
@@ -719,6 +741,7 @@ async def get_my_records_by_category(
             records.append({
                 "record_id": str(m.id),
                 "category": "medications",
+                "use_status": "unknown",
                 "name": m.name,
                 "strength": m.strength,
                 "frequency": m.frequency,
@@ -878,6 +901,7 @@ async def get_my_record_detail(
             "record_id": str(m.id),
             "patient_id": patient_id,
             "category": "medications",
+            "use_status": "unknown",
             "title": f"Medication: {m.name} {m.strength}",
             "fields": {
                 "name": m.name,
@@ -1034,6 +1058,7 @@ async def get_my_prescriptions(
         {
             "_stream": "medication",
             "prescription_id": str(m.id),
+            "use_status": "unknown",
             "medication_name": m.name,
             "strength": m.strength,
             "frequency": m.frequency,
@@ -1070,6 +1095,7 @@ async def get_my_prescriptions(
             prescriptions.append({
                 "_stream": "document",
                 "prescription_id": str(doc.id),
+                "use_status": "unknown",
                 "medication_name": f"External Prescription ({doc_type_str})",
                 "strength": "See Document",
                 "frequency": "See Document",
@@ -1465,6 +1491,7 @@ def _as_uuid(value: object) -> uuid.UUID | None:
 @router.get("/api/v2/patient/{id}/summary", status_code=status.HTTP_200_OK)
 async def get_patient_summary(
     id: str,
+    response: Response,
     provider: ProviderContext = Depends(
         require_clinical_capability(ClinicalCapability.RECORD_READ)
     ),
@@ -1472,6 +1499,7 @@ async def get_patient_summary(
     db: AsyncSession = Depends(get_db_session),
 ):
     """Retrieve de-identified or full clinical summary."""
+    _apply_no_store_headers(response)
     pid_uuid = _parse_uuid(id)
 
     stmt_v = (
@@ -1483,16 +1511,9 @@ async def get_patient_summary(
     res_v = await db.execute(stmt_v)
     vitals_rows = res_v.scalars().all()
 
-    stmt_m = (
-        select(Medication)
-        .where(Medication.patient_id == pid_uuid)
-        .order_by(Medication.prescribed_at.desc())
-        .limit(10)
-    )
-    res_m = await db.execute(stmt_m)
-    meds_rows = res_m.scalars().all()
+    meds_rows, more_medications = await _medication_history_preview(db, pid_uuid)
 
-    stmt_a = select(Allergy).where(Allergy.patient_id == pid_uuid).limit(10)
+    stmt_a = _summary_allergies(pid_uuid)
     res_a = await db.execute(stmt_a)
     alg_rows = res_a.scalars().all()
 
@@ -1515,7 +1536,14 @@ async def get_patient_summary(
         for v in vitals_rows
     ]
     meds_list = [
-        {"name": m.name, "dosage": m.strength, "frequency": m.frequency}
+        {
+            "name": m.name,
+            "dosage": m.strength,
+            "frequency": m.frequency,
+            "prescribed_at": m.prescribed_at.isoformat() if m.prescribed_at else None,
+            "source": m.source,
+            "use_status": "unknown",
+        }
         for m in meds_rows
     ]
     allergies_list = [f"{a.allergen} ({a.severity})" for a in alg_rows]
@@ -1557,8 +1585,11 @@ async def get_patient_summary(
             "allergies": allergies_list,
             "chronic_conditions": [],
             "active_conditions": [],
-            "active_medications": meds_list,
-            "current_medications": meds_list,
+            "active_medications": [],
+            "current_medications": [],
+            "active_medication_status": "unknown",
+            "medication_history": meds_list,
+            "medication_history_has_more": more_medications,
             "latest_vitals": vitals_list,
             "recent_labs": labs_list,
         },
@@ -2145,6 +2176,7 @@ async def get_patient_structured_record(
         {
             "id": str(m.id),
             "name": m.name,
+            "use_status": "unknown",
             "strength": m.strength,
             "frequency": m.frequency,
             "prescribed_at": m.prescribed_at.isoformat(),

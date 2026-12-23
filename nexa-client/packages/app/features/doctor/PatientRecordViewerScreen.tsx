@@ -60,6 +60,7 @@ interface VitalEntry {
 }
 
 interface MedicationEntry {
+  prescribed_at?: string | null
   name: string
   dosage: string
   frequency: string
@@ -103,11 +104,12 @@ interface PatientSummary {
   }
   clinical_summary: {
     blood_group?: string
-    allergies: string[]
+    allergies?: string[]
+    emergencyCategories?: string[]
     chronic_conditions: string[]
     active_conditions?: string[]
-    active_medications: MedicationEntry[]
-    current_medications?: MedicationEntry[]
+    medication_history: MedicationEntry[]
+    medication_history_has_more?: boolean
     latest_vitals: VitalEntry[]
     recent_labs?: LabResultEntry[]
   }
@@ -266,7 +268,6 @@ function mapEmergencySummary(data: EmergencySummaryResponse): PatientSummary {
   const categories = data.categories ?? {}
 
   const allergiesCat = categories['allergies']
-  const medsCat = categories['active_medications']
   const vitalsCat = categories['vitals']
   const labsCat = categories['lab_results']
   const bloodGroupCat = categories['blood_group']
@@ -279,16 +280,11 @@ function mapEmergencySummary(data: EmergencySummaryResponse): PatientSummary {
       // exists on the backend -- otherwise it must stay absent, never a
       // fabricated/default value.
       blood_group: bloodGroupCat?.verified ? String(bloodGroupCat.value ?? '') : undefined,
-      allergies: ((allergiesCat?.items as any[]) ?? []).map((a) => `${a.allergen} (${a.severity})`),
+      emergencyCategories: Object.keys(categories),
+      allergies: allergiesCat?.items?.map((a) => `${a.allergen} (${a.severity})`),
       chronic_conditions: [],
-      active_medications: ((medsCat?.items as any[]) ?? []).map((m) => ({
-        name: m.name,
-        dosage: m.strength,
-        frequency: m.frequency,
-        source: m.source,
-        confidence: m.confidence,
-        verified: m.verified,
-      })),
+      // Never promote an older server's prescription rows into confirmed use.
+      medication_history: [],
       latest_vitals: ((vitalsCat?.items as any[]) ?? []).map((v) => ({
         type: v.type,
         value: v.value,
@@ -429,6 +425,7 @@ export function PatientRecordViewerScreen() {
     try {
       if (isBreakGlassGrant(accessGrant.purpose)) {
         const data = await NexaApiClient.getEmergencySummary(patientId, accessGrant.consentToken)
+        if (data.patient_id !== patientId) throw new Error('Record identity mismatch')
         if (!current()) return
         setLoadedGrant(accessGrant)
         setSummary(mapEmergencySummary(data))
@@ -451,10 +448,12 @@ export function PatientRecordViewerScreen() {
         pii: { patient_name: data.pii?.patient_name ?? 'Unknown', phone: data.pii?.phone ?? '' },
         clinical_summary: {
           blood_group: data.clinical_summary?.blood_group,
-          allergies: data.clinical_summary?.allergies ?? (data as any).allergies ?? [],
+          allergies: data.clinical_summary?.allergies ?? data.allergies,
           chronic_conditions: data.clinical_summary?.chronic_conditions ?? [],
-          active_medications:
-            data.clinical_summary?.active_medications ?? (data as any).medications ?? [],
+          medication_history: data.clinical_summary?.medication_history ??
+            data.clinical_summary?.active_medications ?? data.clinical_summary?.current_medications ??
+            data.medications ?? [],
+          medication_history_has_more: data.clinical_summary?.medication_history_has_more,
           latest_vitals: data.clinical_summary?.latest_vitals ?? (data as any).vitals ?? [],
           recent_labs: data.clinical_summary?.recent_labs ?? [],
         },
@@ -768,19 +767,19 @@ export function PatientRecordViewerScreen() {
 
   if (!summary || !accessGrant || loadedGrant !== accessGrant) return null
 
-  const allergies = summary.clinical_summary?.allergies ?? []
+  const emergency = isBreakGlassGrant(accessGrant.purpose)
+  const granted = summary.clinical_summary.emergencyCategories ?? []
+  const allergyData = summary.clinical_summary.allergies
+  const allergies = Array.isArray(allergyData) ? allergyData : []
   const vitals = summary.clinical_summary?.latest_vitals ?? []
-  const medications =
-    summary.clinical_summary?.active_medications ??
-    summary.clinical_summary?.current_medications ??
-    []
+  const medications = summary.clinical_summary.medication_history
   const labs = summary.clinical_summary?.recent_labs ?? []
   const conditions =
     summary.clinical_summary?.chronic_conditions ??
     summary.clinical_summary?.active_conditions ??
     []
 
-  const allergiesInScope =
+  const allergiesInScope = emergency ? granted.includes('allergies') :
     consentValidation?.scope?.some((scope) =>
       ['clinical', 'full', 'allergies', 'clinical_record', 'patient_summary'].includes(scope)
     ) ?? false
@@ -798,7 +797,13 @@ export function PatientRecordViewerScreen() {
     { key: 'access', label: 'Access Status', icon: <ShieldCheck size={16} /> },
   ]
 
-  const visibleTabs = tabs.filter((t) => availableTabs.includes(t.key))
+  const visibleTabs = tabs.filter(({ key }) => {
+    if (!availableTabs.includes(key)) return false
+    if (!emergency) return true
+    if (key === 'prescriptions') return granted.includes('active_medications')
+    if (key === 'allergies') return allergiesInScope
+    return true
+  })
 
   return (
     <ScrollView>
@@ -929,6 +934,9 @@ export function PatientRecordViewerScreen() {
         )}
 
         {/* Allergies banner — visible when in scope */}
+        {allergiesInScope && !Array.isArray(allergyData) && (
+          <Paragraph color="$nexaDanger">Allergy information unavailable.</Paragraph>
+        )}
         {allergiesInScope && allergies.length > 0 && (
           <Card
             backgroundColor="$nexaDangerSoft"
@@ -946,6 +954,7 @@ export function PatientRecordViewerScreen() {
                 color="$nexaDanger"
               />
               <Text
+                flex={1}
                 color="$nexaDanger"
                 fontSize={14}
                 fontWeight="800"
@@ -1095,9 +1104,9 @@ export function PatientRecordViewerScreen() {
                   flexWrap="wrap"
                   gap="$2"
                 >
-                  {allergies.map((a) => (
+                  {allergies.map((a, index) => (
                     <Card
-                      key={a}
+                      key={index}
                       backgroundColor="$red3"
                       borderRadius="$2"
                       padding="$2"
@@ -1175,16 +1184,23 @@ export function PatientRecordViewerScreen() {
           </YStack>
         )}
 
-        {activeTab === 'prescriptions' && (
+        {activeTab === 'prescriptions' && visibleTabs.some(t => t.key === 'prescriptions') && (
           <YStack gap="$3">
             <Paragraph
               color="$color11"
               fontWeight="700"
             >
-              Active Medications
+              Current medication use is unconfirmed.
             </Paragraph>
-            {medications.length === 0 ? (
-              <Paragraph color="$color11">No active medications.</Paragraph>
+            {!emergency && (
+              <Paragraph color="$color11">
+                {summary.clinical_summary.medication_history_has_more
+                  ? 'Medication history · Latest 10 entries. See Timeline for older entries.'
+                  : 'Medication history'}
+              </Paragraph>
+            )}
+            {emergency ? null : medications.length === 0 ? (
+              <Paragraph color="$color11">No medication history recorded.</Paragraph>
             ) : (
               medications.map((m, i) => (
                 <XStack
@@ -1204,6 +1220,7 @@ export function PatientRecordViewerScreen() {
                   <Text color="$color11">
                     {m.dosage} · {m.frequency}
                   </Text>
+                  {m.prescribed_at && <Text color="$color10">{m.prescribed_at.slice(0, 10)}</Text>}
                   <ProvenanceBadge
                     confidence={m.confidence}
                     source={m.source}
@@ -1292,7 +1309,7 @@ export function PatientRecordViewerScreen() {
           </YStack>
         )}
 
-        {activeTab === 'allergies' && (
+        {activeTab === 'allergies' && allergiesInScope && (
           <YStack gap="$3">
             <Card
               backgroundColor="$red2"
@@ -1325,16 +1342,16 @@ export function PatientRecordViewerScreen() {
                 values must be verified by a clinician before use in treatment decisions.
               </Text>
             </Card>
-            {allergies.length === 0 ? (
+            {!Array.isArray(allergyData) ? null : allergies.length === 0 ? (
               <Paragraph color="$color11">No allergy information recorded in available Nexa Care records.</Paragraph>
             ) : (
               <XStack
                 flexWrap="wrap"
                 gap="$2"
               >
-                {allergies.map((a) => (
+                {allergies.map((a, index) => (
                   <Card
-                    key={a}
+                    key={index}
                     backgroundColor="$red3"
                     borderRadius="$2"
                     padding="$3"

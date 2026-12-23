@@ -95,7 +95,7 @@ async def _fetch_structured_snapshot(
         db_session,
         select(Allergy)
         .where(Allergy.patient_id == patient_id)
-        .order_by(Allergy.severity.desc()),
+        .order_by(Allergy.allergen, Allergy.id),
     )
     medications = await _scalars_all(
         db_session,
@@ -133,16 +133,6 @@ async def _fetch_structured_snapshot(
             **_provenance(allergy),
         }
         for allergy in allergies
-    ]
-    serialized_meds = [
-        {
-            "name": med.name,
-            "strength": med.strength,
-            "frequency": med.frequency,
-            "prescribed_at": _to_json_value(med.prescribed_at),
-            **_provenance(med),
-        }
-        for med in medications
     ]
     serialized_vitals = [
         {
@@ -196,7 +186,8 @@ async def _fetch_structured_snapshot(
         "source": "structured_patient_records",
         "allergies": serialized_allergies,
         "high_risk_allergies": high_risk_allergies,
-        "active_medications": serialized_meds,
+        "active_medications": [],
+        "active_medication_status": "unknown",
         "latest_vitals": serialized_vitals[:5],
         "lab_results": serialized_labs,
         "abnormal_labs": abnormal_labs,
@@ -219,6 +210,11 @@ async def _fetch_legacy_projection(
     if row is None:
         return None
     snapshot = _serialize_snapshot_row(dict(row))
+    # Legacy snapshots contain no current-use attestations.
+    for field in ("active_medications", "current_medications", "medications", "medication_history"):
+        snapshot.pop(field, None)
+    snapshot["active_medications"] = []
+    snapshot["active_medication_status"] = "unknown"
     snapshot.setdefault("source", "legacy_emergency_projection")
     return snapshot
 

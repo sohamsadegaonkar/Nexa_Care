@@ -87,6 +87,7 @@ class TestEmergencySnapshotService(unittest.TestCase):
             row={
                 "patient_id": patient_id,
                 "allergies": ["penicillin"],
+                "active_medications": ["Synthetic legacy drug"],
                 "blood_group": "O+",
                 "updated_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
             }
@@ -97,6 +98,8 @@ class TestEmergencySnapshotService(unittest.TestCase):
         self.assertEqual(result["patient_id"], patient_id)
         self.assertEqual(result["snapshot_status"], "available")
         self.assertEqual(result["snapshot"]["allergies"], ["penicillin"])
+        self.assertNotIn("Synthetic legacy drug", str(result))
+        self.assertEqual(result["snapshot"]["active_medication_status"], "unknown")
         self.assertEqual(result["snapshot"]["patient_id"], str(patient_id))
         self.assertFalse(session.committed)
         self.assertFalse(session.rolled_back)
@@ -162,7 +165,9 @@ class TestEmergencySnapshotService(unittest.TestCase):
         self.assertEqual(snapshot["source"], "structured_patient_records")
         self.assertEqual(snapshot["allergies"][0]["allergen"], "Penicillin")
         self.assertEqual(snapshot["high_risk_allergies"][0]["allergen"], "Penicillin")
-        self.assertEqual(snapshot["active_medications"][0]["name"], "Metformin")
+        self.assertEqual(snapshot["active_medications"], [])
+        self.assertEqual(snapshot["active_medication_status"], "unknown")
+        self.assertNotIn("Metformin", str(snapshot))
         self.assertEqual(snapshot["latest_vitals"][0]["value"], "130/85")
         self.assertEqual(snapshot["abnormal_labs"][0]["test_name"], "HbA1c")
         self.assertEqual(len(session.executed), 5)

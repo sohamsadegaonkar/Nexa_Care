@@ -83,13 +83,13 @@ function mapEmergencySummaryToRecordResponse(
 ): PatientRecordResponse {
   const categories = data.categories ?? {}
   const allergiesCat = categories['allergies']
-  const medsCat = categories['active_medications']
   const diagnosesCat = categories['diagnoses']
 
   return {
     demographics: {},
     clinical: {
-      medications: ((medsCat?.items as any[]) ?? []).map((m) => `${m.name} (${m.frequency})`),
+      // Legacy emergency payloads may contain history without confirmation.
+      medications: categories['active_medications'] ? ['Current medication use is unconfirmed.'] : [],
       allergies: ((allergiesCat?.items as any[]) ?? []).map((a) => `${a.allergen} (${a.severity})`),
       recent_diagnoses: ((diagnosesCat?.items as any[]) ?? []).map((d) => d.summary),
     },
@@ -367,7 +367,7 @@ export function ProfileScreen({ patientId, workflowId }: ProfileScreenProps) {
             Clinical Data
           </Text>
           <ClinicalBlock
-            title="Medications"
+            title={isEmergency ? 'Current medication use' : 'Medication history · Current use unconfirmed'}
             items={medications}
           />
           <ClinicalBlock

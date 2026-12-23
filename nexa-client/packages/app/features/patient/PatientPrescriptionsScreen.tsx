@@ -99,7 +99,7 @@ export default function PatientPrescriptionsScreen() {
           Prescriptions & Medications
         </H2>
         <Paragraph color="$color10" size="$3">
-          Active and historical pharmaceutical treatments with clinical provenance.
+          Medication history and source records. Current use is unconfirmed.
         </Paragraph>
 
         {/* Search Input */}
@@ -252,7 +252,7 @@ export default function PatientPrescriptionsScreen() {
           >
             <Text fontSize={48}>💊</Text>
             <Paragraph color="$color10" size="$4">
-              No active or historical medications on file.
+              No medication history recorded.
             </Paragraph>
             <Paragraph color="$color10" size="$3" opacity={0.6} textAlign="center">
               Prescriptions entered by your treating doctor or extracted from uploaded documents will appear here.

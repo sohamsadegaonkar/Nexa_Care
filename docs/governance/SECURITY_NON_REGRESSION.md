@@ -1000,6 +1000,14 @@ Review this register every 90 days and whenever a security defect, invariant, en
   [deployment and limitations](../../tools/orchestrator_gateway/README.md),
   [validation report](../../tools/orchestrator_gateway/VALIDATION.md).
 
+## Allergy completeness and medication history (23 December 2026)
+
+Apply SEC-002, SEC-005, SEC-015 and SEC-021 to both summary readers. Return all authorized allergy observations, including repeated labels. A missing category, an unavailable read and an empty record have different meanings. None establishes absence of allergies.
+
+The legacy medication table records history without current-use evidence. Preserve historical records for authorized routine readers and mark use unknown. Never infer active use from a date, source or review flag. An active-only emergency category cannot substitute history. Require explicit clinical review before enabling any future current-use source or real-patient rollout.
+
+Validate cross-patient isolation, boundary counts above 10 and 20, empty history, older client payloads and category-restricted emergency reads on synthetic data. This correction changes no consent grants or prescribing authority.
+
 ## Clinician record-viewer truth-in-evidence follow-up (14 November 2026)
 
 **Status:** Branch-level corrective implementation awaiting frontend CI, security/clinical review, and user-authorized merge. This implementation note is **not** a policy expansion or a claim of qualified physical/device or live clinical performance.

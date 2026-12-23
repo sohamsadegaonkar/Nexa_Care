@@ -33,7 +33,7 @@ const CATEGORY_DEFINITIONS: Record<
   medications: {
     label: 'Medications',
     icon: '💊',
-    description: 'Active and historical pharmaceutical prescriptions.',
+    description: 'Medication history. Current use is unconfirmed.',
   },
   vitals: {
     label: 'Vitals',

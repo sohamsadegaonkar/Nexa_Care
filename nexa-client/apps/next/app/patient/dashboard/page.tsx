@@ -328,22 +328,20 @@ export default function PatientDashboardPage() {
       {/* Metrics Row */}
       <XStack flexWrap="wrap" gap="$4">
         <StatCard
-          label="Active Medications"
+          label="Medication history"
           value={displaySummaryValue(
-            healthSummary?.active_medications?.length
-              ? `${healthSummary.active_medications.length} prescribed`
-              : 'None recorded'
+            healthSummary ? `${healthSummary.counts.medications} recorded` : 'Unavailable'
           )}
           tone="neutral"
           icon={<Pill size={20} />}
-          description="Medication entries in your record"
+          description="Current medication use is unconfirmed"
         />
         <StatCard
           label="Allergies on File"
           value={displaySummaryValue(
-            healthSummary?.allergy_highlights?.length
+            Array.isArray(healthSummary?.allergy_highlights)
               ? `${healthSummary.allergy_highlights.length} recorded`
-              : 'None on file'
+              : 'Unavailable'
           )}
           tone={healthSummary?.allergy_highlights?.length ? 'warning' : 'neutral'}
           icon={<AlertTriangle size={20} />}

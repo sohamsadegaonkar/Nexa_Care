@@ -364,3 +364,60 @@ describe('authorized history continuation', () => {
     expect(screen.queryByText('Latest report')).toBeNull()
   })
 })
+
+describe('clinical summary accuracy', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+    clearAccessGrant.mockReset()
+    accessGrant = {
+      requestId: 'req', patientId: 'patient-1', consentToken: 'synthetic',
+      scope: 'clinical', purpose: 'treatment', expiresAt: '2099-01-01T00:00:00Z',
+    }
+  })
+
+  it('shows the eleventh allergy and identifies recent medication as history', async () => {
+    vi.spyOn(NexaApiClient, 'getPatientSummary').mockResolvedValue({
+      patient_id: 'patient-1', shard_scope: 'clinical',
+      pii: { patient_name: '', phone: '', aadhaar_abha_id: '' },
+      clinical_summary: {
+        blood_group: '', chronic_conditions: [], active_medications: [],
+        allergies: [...Array(10).fill('Repeated (mild)'), 'Final entry (severe)'],
+        medication_history: [{
+          name: 'Synthetic dose', dosage: '5 mg', frequency: 'daily',
+          prescribed_at: '2026-12-22', source: 'manual', use_status: 'unknown',
+        }],
+      },
+    })
+    vi.spyOn(NexaApiClient, 'getPatientTimeline').mockResolvedValue({
+      patient_id: 'patient-1', events: [], next_cursor: null,
+    })
+    renderWithTamagui(<PatientRecordViewerScreen />)
+    fireEvent.click(await screen.findByText('Allergies'))
+    expect(await screen.findByText('⚠️ Final entry (severe)')).toBeTruthy()
+    expect(screen.getAllByText('⚠️ Repeated (mild)')).toHaveLength(10)
+    fireEvent.click(screen.getByText('Prescriptions'))
+    expect(await screen.findByText('Synthetic dose')).toBeTruthy()
+    expect(screen.getByText('Current medication use is unconfirmed.')).toBeTruthy()
+    expect(screen.queryByText('Active Medications')).toBeNull()
+  })
+
+  it('keeps legacy history and excluded allergies out of emergency access', async () => {
+    accessGrant.purpose = 'EMERGENCY'
+    const routine = vi.spyOn(NexaApiClient, 'getPatientSummary')
+    vi.spyOn(NexaApiClient, 'getEmergencySummary').mockResolvedValue({
+      patient_id: 'patient-1', retrieved_at: '2026-12-23',
+      categories: {
+        active_medications: {
+          category: 'active_medications', available: true, items: [{ name: 'Unconfirmed legacy row' }],
+        },
+      },
+    })
+    renderWithTamagui(<PatientRecordViewerScreen />)
+    fireEvent.click(await screen.findByText('Prescriptions'))
+    expect(await screen.findByText('Current medication use is unconfirmed.')).toBeTruthy()
+    expect(screen.queryByText('Unconfirmed legacy row')).toBeNull()
+    expect(screen.queryByText('Allergies')).toBeNull()
+    expect(screen.queryByText(/No allergy information/)).toBeNull()
+    expect(routine).not.toHaveBeenCalled()
+  })
+})
