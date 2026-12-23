@@ -10,6 +10,8 @@ values.
 from __future__ import annotations
 
 import asyncio
+import base64
+from collections.abc import Awaitable, Callable
 import hashlib
 import hmac
 import io
@@ -26,6 +28,9 @@ from app.models.pipeline import (
     DocumentStorage as DocumentStorageRecord,
     ExtractionJob,
     ExtractionProviderJobRecord,
+)
+from app.services.patient_external_record_source_safety import (
+    qualify_patient_source_for_extraction,
 )
 from app.services.document_storage import DocumentStorage, DocumentStorageError
 
@@ -91,6 +96,7 @@ class TextractStagingMetadata:
     content_hash: str
     page_count: int
     reused: bool = False
+    version_id: str | None = None
 
 
 def _uuid(value: object, code: str) -> uuid.UUID:
@@ -188,6 +194,7 @@ class TextractSourceStager:
         db: AsyncSession,
         *,
         provider_attempt_id: uuid.UUID | str,
+        before_source_retrieval: Callable[[], Awaitable[None]],
         require_multipage: bool = True,
     ) -> PreparedTextractSource:
         attempt_uuid = _uuid(provider_attempt_id, "ASYNC_PROVIDER_ATTEMPT_NOT_FOUND")
@@ -207,6 +214,7 @@ class TextractSourceStager:
             tenant_id=attempt.tenant_id,
             patient_id=attempt.patient_id,
             source_document_id=attempt.source_document_id,
+            before_source_retrieval=before_source_retrieval,
             require_multipage=require_multipage,
         )
 
@@ -219,6 +227,7 @@ class TextractSourceStager:
         tenant_id: uuid.UUID | str,
         patient_id: uuid.UUID | str,
         source_document_id: uuid.UUID | str,
+        before_source_retrieval: Callable[[], Awaitable[None]],
         require_multipage: bool = True,
     ) -> PreparedTextractSource:
         attempt_uuid = _uuid(provider_attempt_id, "ASYNC_PROVIDER_ATTEMPT_NOT_FOUND")
@@ -253,6 +262,7 @@ class TextractSourceStager:
             or not document.storage_ref.startswith("s3://")
         ):
             raise TextractSourceStagingError("ASYNC_PROVIDER_GRAPH_BINDING_MISMATCH")
+        await before_source_retrieval()
         try:
             source = await self.storage.get_document_bytes(
                 document.storage_ref,
@@ -264,7 +274,7 @@ class TextractSourceStager:
                 "ASYNC_PROVIDER_SOURCE_UNAVAILABLE"
             ) from exc
         digest = hashlib.sha256(source).hexdigest()
-        if document.content_hash and (
+        if not document.content_hash or (
             not _SHA256_RE.fullmatch(document.content_hash)
             or not hmac.compare_digest(digest, document.content_hash)
         ):
@@ -288,90 +298,105 @@ class TextractSourceStager:
             ),
         )
 
-    async def stage(self, prepared: PreparedTextractSource) -> TextractStagingMetadata:
+    async def stage(
+        self,
+        prepared: PreparedTextractSource,
+        *,
+        before_write: Callable[[], Awaitable[None]],
+    ) -> TextractStagingMetadata:
+        if (
+            prepared.bucket != self.config.bucket
+            or prepared.key
+            != deterministic_staging_key(
+                tenant_id=prepared.tenant_id,
+                provider_attempt_id=prepared.provider_attempt_id,
+            )
+            or prepared.content_type != "application/pdf"
+        ):
+            raise TextractSourceStagingError("ASYNC_PROVIDER_GRAPH_BINDING_MISMATCH")
+        decision = await qualify_patient_source_for_extraction(
+            prepared.bytes_,
+            mime_type=prepared.content_type,
+            expected_hash=prepared.content_hash,
+        )
+        if decision.page_count != prepared.page_count:
+            raise TextractSourceStagingError("ASYNC_PROVIDER_SOURCE_PAGE_COUNT_INVALID")
+        checksum = base64.b64encode(bytes.fromhex(decision.content_hash)).decode(
+            "ascii"
+        )
         expected = {
             "source-sha256": prepared.content_hash,
             "source-document-id": str(prepared.source_document_id),
             "source-tenant-id": str(prepared.tenant_id),
             "page-count": str(prepared.page_count),
         }
-        head: dict[str, Any] | None = None
-        try:
-            head = await self._io(
-                "head_object", Bucket=prepared.bucket, Key=prepared.key
+        location = {"Bucket": prepared.bucket, "Key": prepared.key}
+
+        async def existing() -> TextractStagingMetadata:
+            head = await self._io("head_object", **location, ChecksumMode="ENABLED")
+            # User metadata alone cannot establish the bytes currently in S3.
+            if (
+                head.get("ChecksumSHA256") != checksum
+                or head.get("ServerSideEncryption") != "aws:kms"
+                or any(
+                    _metadata_value(head.get("Metadata"), k) != v
+                    for k, v in expected.items()
+                )
+            ):
+                raise TextractSourceStagingError(
+                    "ASYNC_PROVIDER_SOURCE_STAGING_CONFLICT"
+                )
+            return TextractStagingMetadata(
+                prepared.bucket,
+                prepared.key,
+                prepared.content_type,
+                prepared.content_hash,
+                prepared.page_count,
+                reused=True,
+                version_id=head.get("VersionId"),
             )
+
+        try:
+            return await existing()
         except ClientError as exc:
             if not _not_found(exc):
                 raise TextractSourceStagingError(
                     "ASYNC_PROVIDER_STAGING_UNAVAILABLE"
                 ) from exc
-        if head is not None:
-            metadata = head.get("Metadata")
-            if any(
-                _metadata_value(metadata, key) != value
-                for key, value in expected.items()
-            ):
-                raise TextractSourceStagingError(
-                    "ASYNC_PROVIDER_SOURCE_STAGING_CONFLICT"
-                )
-            return TextractStagingMetadata(
-                prepared.bucket,
-                prepared.key,
-                prepared.content_type,
-                prepared.content_hash,
-                prepared.page_count,
-                reused=True,
-            )
-        kwargs = {
-            "Bucket": prepared.bucket,
-            "Key": prepared.key,
-            "Body": prepared.bytes_,
-            "ContentType": prepared.content_type,
-            "ServerSideEncryption": "aws:kms",
-            "SSEKMSKeyId": self.config.kms_key_id,
-            "Metadata": expected,
-            "IfNoneMatch": "*",
-        }
+        await before_write()
         try:
-            await self._io("put_object", **kwargs)
+            response = await self._io(
+                "put_object",
+                **location,
+                Body=prepared.bytes_,
+                ContentType=prepared.content_type,
+                ServerSideEncryption="aws:kms",
+                SSEKMSKeyId=self.config.kms_key_id,
+                Metadata=expected,
+                IfNoneMatch="*",
+                ChecksumSHA256=checksum,
+            )
         except ClientError as exc:
-            # A concurrent creator may win the conditional put.  Re-read and
-            # verify its immutable source metadata before reusing it.
-            code = str(exc.response.get("Error", {}).get("Code", ""))
-            if code not in {"PreconditionFailed", "412"}:
+            if str(exc.response.get("Error", {}).get("Code", "")) not in {
+                "PreconditionFailed",
+                "412",
+            }:
                 raise TextractSourceStagingError(
                     "ASYNC_PROVIDER_STAGING_UNAVAILABLE"
                 ) from exc
             try:
-                head = await self._io(
-                    "head_object", Bucket=prepared.bucket, Key=prepared.key
-                )
-            except Exception as head_exc:  # noqa: BLE001
+                return await existing()
+            except ClientError as head_exc:
                 raise TextractSourceStagingError(
                     "ASYNC_PROVIDER_STAGING_UNAVAILABLE"
                 ) from head_exc
-            metadata = head.get("Metadata")
-            if any(
-                _metadata_value(metadata, key) != value
-                for key, value in expected.items()
-            ):
-                raise TextractSourceStagingError(
-                    "ASYNC_PROVIDER_SOURCE_STAGING_CONFLICT"
-                )
-            return TextractStagingMetadata(
-                prepared.bucket,
-                prepared.key,
-                prepared.content_type,
-                prepared.content_hash,
-                prepared.page_count,
-                reused=True,
-            )
         return TextractStagingMetadata(
             prepared.bucket,
             prepared.key,
             prepared.content_type,
             prepared.content_hash,
             prepared.page_count,
+            version_id=response.get("VersionId"),
         )
 
     async def delete(

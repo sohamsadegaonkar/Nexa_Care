@@ -16,7 +16,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 import boto3
@@ -278,12 +278,19 @@ class RemoteExtractionProvider(ExtractionProvider):
         self._client = client
 
     async def extract_bytes(
-        self, document_bytes: bytes, *, mime_type: str, request_id: str
+        self,
+        document_bytes: bytes,
+        *,
+        mime_type: str,
+        request_id: str,
+        before_retry: Callable[[], Awaitable[None]] | None = None,
     ) -> ExtractionProviderResult:
         started = time.perf_counter()
         last_error: DocumentExtractionError | None = None
         traces: list[ProviderAttemptTrace] = []
         for attempt in range(1, self.config.provider_max_attempts + 1):
+            if attempt > 1 and before_retry is not None:
+                await before_retry()
             try:
                 client = self._client or httpx.AsyncClient(
                     timeout=self.config.timeout_seconds
@@ -554,7 +561,12 @@ class AwsTextractExtractionProvider(ExtractionProvider):
         )
 
     async def extract_bytes(
-        self, document_bytes: bytes, *, mime_type: str, request_id: str
+        self,
+        document_bytes: bytes,
+        *,
+        mime_type: str,
+        request_id: str,
+        before_retry: Callable[[], Awaitable[None]] | None = None,
     ) -> ExtractionProviderResult:
         if mime_type not in TEXTRACT_SUPPORTED_MIME_TYPES:
             raise InvalidDocumentError("Document type is not supported")
@@ -565,6 +577,8 @@ class AwsTextractExtractionProvider(ExtractionProvider):
         last_error: DocumentExtractionError | None = None
         traces: list[ProviderAttemptTrace] = []
         for attempt in range(1, self.config.provider_max_attempts + 1):
+            if attempt > 1 and before_retry is not None:
+                await before_retry()
             try:
                 client = self._get_client()
                 response = await asyncio.wait_for(

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from tests.helpers.provider_source import PDF, PDF_HASH, scanner_patch
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -167,8 +168,8 @@ async def _fixture(
                         uploader_id=provider.actor_uid,
                         storage_ref=f"c1-{document_id}",
                         content_type="application/pdf",
-                        size=16,
-                        content_hash=uuid.uuid4().hex * 2,
+                        size=len(PDF),
+                        content_hash=PDF_HASH,
                         upload_purpose="c1-qualification",
                         consent_session_id=f"c1-consent-{document_id}",
                         source_system="C1_SYNTHETIC",
@@ -535,7 +536,7 @@ class _PipelineProvider(DemoExtractionProvider):
     async def extract_bytes(
         self, document_bytes: bytes, *, mime_type: str, request_id: str
     ):
-        assert document_bytes == b"c1-pipeline"
+        assert document_bytes == PDF
         assert mime_type == "application/pdf"
         assert request_id
         self.calls += 1
@@ -653,10 +654,7 @@ def _pipeline_patches(provider, storage, kms):
             "app.services.pipeline_orchestrator._assess_extracted_identity",
             AsyncMock(return_value=None),
         ),
-        patch(
-            "app.services.pipeline_orchestrator.append_audit_log_or_503",
-            AsyncMock(return_value=True),
-        ),
+        scanner_patch(),
         patch(
             "app.services.pipeline_orchestrator.enqueue_audit_event",
             AsyncMock(return_value=None),
@@ -687,7 +685,7 @@ async def test_scenario_19_pipeline_graphs_remain_isolated(separate_tenants: boo
         storage = type(
             "Storage",
             (),
-            {"get_document_bytes": AsyncMock(return_value=b"c1-pipeline")},
+            {"get_document_bytes": AsyncMock(return_value=PDF)},
         )()
         kms = _PipelineKms()
         provider = _PipelineProvider("shared")
@@ -785,7 +783,7 @@ async def test_scenario_19_same_job_concurrency_and_completed_replay_are_idempot
         storage = type(
             "Storage",
             (),
-            {"get_document_bytes": AsyncMock(return_value=b"c1-pipeline")},
+            {"get_document_bytes": AsyncMock(return_value=PDF)},
         )()
         provider = _PipelineProvider("same-job")
         kms = _PipelineKms()

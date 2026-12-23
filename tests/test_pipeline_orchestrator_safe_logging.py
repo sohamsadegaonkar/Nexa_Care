@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from tests.helpers.provider_source import PDF, PDF_HASH, scanner_patch
 
 from app.ai.extractor import (
     DEMO_MEDICAL_DOCUMENT_CONTRACT_VERSION,
@@ -97,8 +98,8 @@ def _make_job_and_document() -> tuple[ExtractionJob, DocumentStorageRecord]:
         uploader_id="doctor-1",
         storage_ref="local://fake-ref",
         content_type="application/pdf",
-        size=1024,
-        content_hash="a" * 64,
+        size=len(PDF),
+        content_hash=PDF_HASH,
         uploaded_at=now,
     )
     job = ExtractionJob(
@@ -151,7 +152,7 @@ async def test_internal_failure_log_never_leaks_exception_text(
                 return_value=fake_storage,
             ),
             patch(
-                "app.services.pipeline_orchestrator.append_audit_log_or_503",
+                "app.services.pipeline_orchestrator.enqueue_audit_event",
                 AsyncMock(return_value=True),
             ),
         ):
@@ -191,11 +192,12 @@ async def test_internal_failure_log_never_leaks_exception_text(
 
 
 @pytest.mark.asyncio
+@scanner_patch()
 async def test_document_only_confidence_routes_source_only_without_staging():
     job, document = _make_job_and_document()
     db = _FakeDB(job, document)
     fake_storage = AsyncMock()
-    fake_storage.get_document_bytes = AsyncMock(return_value=b"%PDF-1.7")
+    fake_storage.get_document_bytes = AsyncMock(return_value=PDF)
     fake_extractor = _fixture_demo_extractor(
         _trusted_document(
             ExtractedMedicalDocument(
@@ -230,10 +232,6 @@ async def test_document_only_confidence_routes_source_only_without_staging():
             )(),
         ),
         patch(
-            "app.services.pipeline_orchestrator.append_audit_log_or_503",
-            AsyncMock(return_value=True),
-        ),
-        patch(
             "app.services.pipeline_orchestrator.validate_live_document_processing_request",
             AsyncMock(return_value=object()),
         ),
@@ -266,13 +264,14 @@ async def test_document_only_confidence_routes_source_only_without_staging():
 
 
 @pytest.mark.asyncio
+@scanner_patch()
 async def test_routing_failure_rolls_back_before_terminal_job_update():
     job, document = _make_job_and_document()
     job.authorization_provider_id = "doctor-1"
     job.consent_request_id = "workflow-1"
     db = _FakeDB(job, document)
     fake_storage = AsyncMock()
-    fake_storage.get_document_bytes = AsyncMock(return_value=b"%PDF-1.7")
+    fake_storage.get_document_bytes = AsyncMock(return_value=PDF)
     fake_extractor = _fixture_demo_extractor(
         _trusted_document(
             ExtractedMedicalDocument(
@@ -306,7 +305,7 @@ async def test_routing_failure_rolls_back_before_terminal_job_update():
             )(),
         ),
         patch(
-            "app.services.pipeline_orchestrator.append_audit_log_or_503",
+            "app.services.pipeline_orchestrator.enqueue_audit_event",
             AsyncMock(return_value=True),
         ),
         patch(

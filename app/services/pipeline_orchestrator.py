@@ -4,15 +4,16 @@ from __future__ import annotations
 
 from app.security.audit_context import AuditContext, AuditDomain
 
+import asyncio
 import logging
 import re
 import secrets
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy import and_, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.extractor import (
@@ -38,6 +39,7 @@ from app.ai.candidate_eligibility import (
 )
 from app.core.config import get_document_extraction_config, get_document_storage_config
 from app.core.document_processing_gate import (
+    DELEGATED_PROCESSING_JOB_STATES,
     DelegatedClinicalTrustError,
     DelegatedClinicalTrustQuarantineUnavailable,
     quarantine_delegated_clinical_trust_denial,
@@ -54,9 +56,19 @@ from app.models.pipeline import (
 from app.models.extraction_decision import ExtractionDecisionPolicy
 from app.models.field_evidence import EvidenceIssue, SnapshotState
 from app.models.shards import NexaVault
-from app.observability.audit_ledger import append_audit_log_or_503
+from app.services.provider_ingestion_worker import (
+    LEASE,
+    LeaseLost,
+    check_failure_ownership,
+    check_lease,
+    due_jobs,
+)
 from app.observability.safe_exceptions import log_safe_exception
 from app.services.document_storage import DocumentStorageError, get_document_storage
+from app.services.patient_external_record_source_safety import (
+    PatientSourceSafetyError,
+    qualify_patient_source_for_extraction,
+)
 from app.services.extraction_evidence_adapter import (
     CurrentExtractionBinding,
     adapt_current_extracted_field,
@@ -292,9 +304,11 @@ async def _persist_candidate_idempotently(
 
 
 async def _rollback_and_reload_job(
-    db: AsyncSession, job_uuid: uuid.UUID
+    db: AsyncSession, job_uuid: uuid.UUID, attempt: int
 ) -> ExtractionJob:
     await db.rollback()
+    if _is_postgresql_session(db):
+        await check_failure_ownership(db, job_uuid, attempt)
     return (
         await db.execute(
             select(ExtractionJob).where(ExtractionJob.id == job_uuid).with_for_update()
@@ -649,40 +663,62 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
     except (TypeError, ValueError):
         return {"status": "extraction_failed_terminal", "error_code": "INVALID_JOB_ID"}
 
+    try:
+        async with asyncio.timeout(LEASE.total_seconds()):
+            return await _process_attempt(job_uuid, db)
+    except (LeaseLost, TimeoutError):
+        await db.rollback()
+        return {"job_id": str(job_uuid), "status": "lease_lost"}
+
+
+async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, Any]:
     job = (
         await db.execute(
-            select(ExtractionJob).where(ExtractionJob.id == job_uuid).with_for_update()
+            select(ExtractionJob)
+            .where(ExtractionJob.id == job_uuid)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
     if job is None:
         return {"status": "extraction_failed_terminal", "error_code": "JOB_NOT_FOUND"}
+    if job.status not in DELEGATED_PROCESSING_JOB_STATES or (
+        _is_postgresql_session(db)
+        and await db.scalar(due_jobs().where(ExtractionJob.id == job_uuid)) is None
+    ):
+        return {"job_id": str(job.id), "status": job.status, "idempotent": True}
     audit_context = AuditContext.for_tenant(
         tenant_id=str(job.tenant_id),
         domain=AuditDomain.PIPELINE,
     )
-    if job.status in {
-        "extracted",
-        "validation_pending",
-        "review_pending",
-        "ready_for_commit",
-        "committed",
-        "source_only",
-        "quarantined",
-    }:
-        return {"job_id": str(job.id), "status": job.status, "idempotent": True}
-    now = datetime.now(timezone.utc)
-    if job.status == "extracting" and isinstance(job.processing_started_at, datetime):
-        started = job.processing_started_at
-        if started.tzinfo is None:
-            started = started.replace(tzinfo=timezone.utc)
-        if now - started < timedelta(minutes=15):
-            return {"job_id": str(job.id), "status": "extracting", "idempotent": True}
+    config = get_document_extraction_config()
+    now = (
+        await db.scalar(select(func.clock_timestamp()))
+        if _is_postgresql_session(db)
+        else datetime.now(timezone.utc)
+    )
+    if int(job.attempt_count or 0) >= config.job_max_attempts:
+        # Includes a process dying during its last permitted execution.
+        job.status = "quarantined"
+        job.error_code = "PROVIDER_RETRY_EXHAUSTED"
+        job.retryable = False
+        job.completed_at = now
+        await create_retry_exhausted_quarantine(db, job=job, occurred_at=now)
+        await db.commit()
+        return {
+            "job_id": str(job_uuid),
+            "status": job.status,
+            "error_code": job.error_code,
+        }
 
     try:
         await recheck_delegated_document_processing_trust(job=job, db=db)
     except DelegatedClinicalTrustError as exc:
         quarantined = await quarantine_delegated_clinical_trust_denial(
-            db=db, job_id=job.id, error_code=exc.code
+            db=db,
+            job_id=job.id,
+            error_code=exc.code,
+            expected_attempt=job.attempt_count,
         )
         return {
             "job_id": str(quarantined.id),
@@ -690,19 +726,20 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
             "error_code": quarantined.error_code,
         }
 
-    # This immutable snapshot owns both budgets throughout this JOB ATTEMPT.
-    config = get_document_extraction_config()
     job.status = "extracting"
     job.processing_started_at = now
+    job.completed_at = None
     job.attempt_count = int(job.attempt_count or 0) + 1
     job.error_code = None
     job.retryable = False
     job.extractor_provider = config.provider
-    await db.commit()
-
-    await append_audit_log_or_503(
+    attempt_number = job.attempt_count
+    await enqueue_audit_event(
+        db,
         audit_context=audit_context,
-        actor_uid=job.uploader_id or "SYSTEM_PIPELINE",
+        patient_id=str(job.patient_id),
+        idempotency_key=f"extraction:{job.id}:{attempt_number}:started",
+        actor_id=job.uploader_id or "SYSTEM_PIPELINE",
         event_type="EXTRACTION_JOB_STARTED",
         target_id=str(job.id),
         status="STARTED",
@@ -715,6 +752,13 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
         },
     )
 
+    await db.commit()
+
+    async def authorize_attempt(*, lock: bool = False) -> None:
+        if _is_postgresql_session(db):
+            await check_lease(db, job_uuid, attempt_number, lock=lock)
+        await recheck_delegated_document_processing_trust(job=job, db=db)
+
     try:
         document = (
             await db.execute(
@@ -723,7 +767,13 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
                 )
             )
         ).scalar_one_or_none()
-        if document is None or job.tenant_id is None:
+        if (
+            document is None
+            or job.tenant_id is None
+            or document.tenant_id != job.tenant_id
+            or document.patient_id != job.patient_id
+            or document.id != job.document_id
+        ):
             raise DocumentStorageError("Document metadata unavailable")
         if async_multipage_eligible(
             provider=config.provider,
@@ -760,10 +810,11 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
                 patient_id=job.patient_id,
                 source_document_id=job.document_id,
                 job_attempt_number=job.attempt_count,
-                before_source_retrieval=lambda: recheck_delegated_document_processing_trust(
-                    job=job, db=db
-                ),
+                before_source_retrieval=authorize_attempt,
             )
+            # create_provider_attempt locks the parent. Fence a slow preflight
+            # before SUBMITTING can become durable.
+            await authorize_attempt(lock=True)
             start_result = await start_async_provider_attempt(
                 db,
                 provider_attempt_id=attempt.id,
@@ -773,9 +824,7 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
                     region=getattr(config, "aws_region", "ap-south-1"),
                     timeout_seconds=getattr(config, "timeout_seconds", 30.0),
                 ),
-                before_provider_submission=lambda: recheck_delegated_document_processing_trust(
-                    job=job, db=db
-                ),
+                before_provider_submission=authorize_attempt,
             )
             return {
                 "job_id": str(job.id),
@@ -788,22 +837,33 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
         storage = get_document_storage()
         # The preceding lifecycle and metadata work may await.  Reauthorize at
         # the actual PHI boundary, with no unrelated await before decryption.
-        await recheck_delegated_document_processing_trust(job=job, db=db)
+        await authorize_attempt()
         document_bytes = await storage.get_document_bytes(
             document.storage_ref,
             tenant_id=str(job.tenant_id),
             patient_id=str(job.patient_id),
         )
+        await qualify_patient_source_for_extraction(
+            document_bytes,
+            mime_type=document.content_type,
+            expected_hash=document.content_hash or "",
+        )
         extractor = get_medical_document_extractor(config)
+        retry_guard = {}
+        if isinstance(
+            extractor, (AwsTextractExtractionProvider, RemoteExtractionProvider)
+        ):
+            retry_guard["before_retry"] = authorize_attempt
         # Source retrieval and extractor selection may await.  The protected
         # provider submission therefore needs a separate current checkpoint.
-        await recheck_delegated_document_processing_trust(job=job, db=db)
+        await authorize_attempt()
         provider_result = await extractor.extract_bytes(
             document_bytes,
             mime_type=document.content_type,
             request_id=job.request_id or str(job.id),
+            **retry_guard,
         )
-        await recheck_delegated_document_processing_trust(job=job, db=db)
+        await authorize_attempt(lock=True)
         provider_result = _validated_provider_result(
             provider_result,
             extractor=extractor,
@@ -820,17 +880,7 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
         # Preserve trusted lifecycle provenance before protected interpretation.
         await db.commit()
         if _is_postgresql_session(db):
-            job = (
-                await db.execute(
-                    select(ExtractionJob)
-                    .where(ExtractionJob.id == job_uuid)
-                    .with_for_update()
-                )
-            ).scalar_one()
-            if job.status != "extracting" or job.attempt_count < 1:
-                raise ProviderResponseError(
-                    "Extraction lifecycle state changed unexpectedly"
-                )
+            await check_lease(db, job_uuid, attempt_number, lock=True)
         del document_bytes
         identity_decision = await _assess_extracted_identity(
             extracted, job.patient_id, db
@@ -877,9 +927,8 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
 
         await recheck_delegated_document_processing_trust(job=job, db=db)
 
-        job.status = "extracted"
-        await db.flush()
-        job.status = "validation_pending"
+        # Keep the parent in its leased state until the routing transaction
+        # is ready to publish. Intermediate work is never a completed result.
         candidates = _candidate_fields(extracted)
         eligibility_counts = _eligibility_counts(candidates)
         extracted_at = datetime.now(timezone.utc)
@@ -974,6 +1023,7 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
                 )
 
         if not evidence_records:
+            await authorize_attempt()
             job.status = (
                 "quarantined"
                 if identity_quarantine
@@ -1165,6 +1215,7 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
         source_only_count = sum(
             result.routing.lane == "SOURCE_ONLY" for result in results
         )
+        await authorize_attempt()
         job.status = "quarantined" if quarantine_count else "source_only"
         job.error_code = (
             identity_error_code
@@ -1203,9 +1254,11 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
             "quarantine_count": quarantine_count,
             **eligibility_counts,
         }
+    except LeaseLost:
+        raise
     except DelegatedClinicalTrustError as exc:
         quarantined = await quarantine_delegated_clinical_trust_denial(
-            db=db, job_id=job_uuid, error_code=exc.code
+            db=db, job_id=job_uuid, error_code=exc.code, expected_attempt=attempt_number
         )
         return {
             "job_id": str(quarantined.id),
@@ -1217,13 +1270,22 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
         # The outbox is part of the fail-closed denial boundary.  A caller may
         # retry the worker, but it must never continue protected processing.
         raise
+    except PatientSourceSafetyError as exc:
+        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
+        job.retryable = exc.retryable and job.attempt_count < config.job_max_attempts
+        job.status = "extraction_failed_retryable" if job.retryable else "quarantined"
+        job.error_code = exc.code
+        if exc.retryable and not job.retryable:
+            await create_retry_exhausted_quarantine(
+                db, job=job, occurred_at=datetime.now(timezone.utc)
+            )
     except EncryptionError:
-        job = await _rollback_and_reload_job(db, job_uuid)
+        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
         job.status = "validation_failed"
         job.error_code = "IDENTITY_VALIDATION_UNAVAILABLE"
         job.retryable = False
     except DocumentExtractionError as exc:
-        job = await _rollback_and_reload_job(db, job_uuid)
+        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
         await persist_provider_attempt_events(
             db,
             job=job,
@@ -1244,27 +1306,27 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
                 db, job=job, occurred_at=datetime.now(timezone.utc)
             )
     except DocumentStorageError:
-        job = await _rollback_and_reload_job(db, job_uuid)
+        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
         job.status = "extraction_failed_terminal"
         job.error_code = "DOCUMENT_STORAGE_UNAVAILABLE"
         job.retryable = False
     except TextractSourceStagingError as exc:
-        job = await _rollback_and_reload_job(db, job_uuid)
+        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
         job.status = "extraction_failed_terminal"
         job.error_code = exc.code
         job.retryable = False
     except ExtractionEvidenceInstanceCollision:
-        job = await _rollback_and_reload_job(db, job_uuid)
+        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
         job.status = "extraction_failed_terminal"
         job.error_code = "EVIDENCE_INSTANCE_ID_COLLISION"
         job.retryable = False
     except ExtractionAttemptEventCollision:
-        job = await _rollback_and_reload_job(db, job_uuid)
+        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
         job.status = "extraction_failed_terminal"
         job.error_code = "EXTRACTION_ATTEMPT_EVENT_COLLISION"
         job.retryable = False
     except Exception as exc:
-        job = await _rollback_and_reload_job(db, job_uuid)
+        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
         log_safe_exception(
             logger,
             exc,
@@ -1276,11 +1338,17 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
         job.error_code = "EXTRACTION_INTERNAL_ERROR"
         job.retryable = False
 
-    job.completed_at = datetime.now(timezone.utc)
-    await db.commit()
-    await append_audit_log_or_503(
+    job.completed_at = (
+        await db.scalar(select(func.clock_timestamp()))
+        if _is_postgresql_session(db)
+        else datetime.now(timezone.utc)
+    )
+    await enqueue_audit_event(
+        db,
         audit_context=audit_context,
-        actor_uid=job.uploader_id or "SYSTEM_PIPELINE",
+        patient_id=str(job.patient_id),
+        idempotency_key=f"extraction:{job.id}:{attempt_number}:failed",
+        actor_id=job.uploader_id or "SYSTEM_PIPELINE",
         event_type="EXTRACTION_JOB_FAILED",
         target_id=str(job.id),
         status="FAILED",
@@ -1293,6 +1361,7 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
             "attempt_count": job.attempt_count,
         },
     )
+    await db.commit()
     return {
         "job_id": str(job.id),
         "status": job.status,

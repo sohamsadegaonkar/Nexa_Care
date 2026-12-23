@@ -10,6 +10,7 @@ import uuid
 from unittest.mock import AsyncMock
 
 import pytest
+from tests.helpers.provider_source import scanner_patch
 from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pypdf import PdfWriter
@@ -111,7 +112,8 @@ class _FakeS3:
     def __init__(self):
         self.objects: dict[tuple[str, str], dict] = {}
 
-    def head_object(self, *, Bucket: str, Key: str):
+    def head_object(self, *, Bucket: str, Key: str, ChecksumMode: str):
+        assert ChecksumMode == "ENABLED"
         try:
             return self.objects[(Bucket, Key)]
         except KeyError as exc:
@@ -124,9 +126,12 @@ class _FakeS3:
         self.objects[identity] = {
             "Body": kwargs["Body"],
             "Metadata": kwargs["Metadata"],
+            "ChecksumSHA256": kwargs["ChecksumSHA256"],
             "ServerSideEncryption": kwargs["ServerSideEncryption"],
             "SSEKMSKeyId": kwargs["SSEKMSKeyId"],
         }
+
+        return {}
 
     def delete_object(self, *, Bucket: str, Key: str):
         self.objects.pop((Bucket, Key), None)
@@ -187,6 +192,7 @@ async def _count(db, model, job_id: uuid.UUID) -> int:
 
 
 @pytest.mark.asyncio
+@scanner_patch()
 async def test_scenario_6_timeout_recovery_preserves_attempt_and_blocks_partial_handoff(
     monkeypatch,
 ):

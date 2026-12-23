@@ -6,12 +6,13 @@ import asyncio
 import hashlib
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from tests.helpers.provider_source import PDF, PDF_HASH, scanner_patch, synthetic_pdf
 from fastapi import BackgroundTasks, HTTPException, UploadFile
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -398,7 +399,7 @@ async def test_scenario_9_production_orchestrator_persists_exact_conflict() -> N
             algorithm="AES-256-GCM",
         )
 
-    storage = SimpleNamespace(get_document_bytes=AsyncMock(return_value=b"synthetic"))
+    storage = SimpleNamespace(get_document_bytes=AsyncMock(return_value=PDF))
     # The first controlled fault represents partial synthetic value A that is
     # never returned across the trusted boundary.  Only the complete Y result
     # below is permitted to become durable clinical evidence.
@@ -427,7 +428,12 @@ async def test_scenario_9_production_orchestrator_persists_exact_conflict() -> N
     try:
         async with factory() as db:
             await _seed_identity_graph(db, tenant=tenant, patient=patient)
-            db.add(_document(tenant=tenant, patient=patient, document_id=document_id))
+            document = _document(
+                tenant=tenant, patient=patient, document_id=document_id
+            )
+            document.content_hash = PDF_HASH
+            document.size = len(PDF)
+            db.add(document)
             db.add(job)
             await db.commit()
 
@@ -467,10 +473,7 @@ async def test_scenario_9_production_orchestrator_persists_exact_conflict() -> N
                     "validate_live_document_processing_request",
                     AsyncMock(return_value=_live_capability()),
                 ),
-                patch(
-                    "app.services.pipeline_orchestrator.append_audit_log_or_503",
-                    AsyncMock(return_value=True),
-                ),
+                scanner_patch(),
             ):
                 first_result = await pipeline_orchestrator.process_extraction_job(
                     str(job.id), db
@@ -509,6 +512,9 @@ async def test_scenario_9_production_orchestrator_persists_exact_conflict() -> N
                         )
                     )
                 ).scalar_one() == 0
+                retry = await db.get(ExtractionJob, job.id)
+                retry.completed_at -= timedelta(minutes=10)
+                await db.commit()
                 result = await pipeline_orchestrator.process_extraction_job(
                     str(job.id), db
                 )
@@ -653,16 +659,13 @@ async def test_scenario_11_local_invalid_document_creates_no_clinical_graph() ->
                     "app.services.pipeline_orchestrator.get_document_extraction_config",
                     return_value=provider.config,
                 ),
-                patch(
-                    "app.services.pipeline_orchestrator.append_audit_log_or_503",
-                    AsyncMock(return_value=True),
-                ),
+                scanner_patch(),
             ):
                 result = await pipeline_orchestrator.process_extraction_job(
                     str(job.id), db
                 )
-            assert result["status"] == "extraction_failed_terminal"
-            assert result["error_code"] == "INVALID_DOCUMENT"
+            assert result["status"] == "quarantined"
+            assert result["error_code"] == "SOURCE_SIZE_POLICY_REJECTED"
             assert result["retryable"] is False
             assert client.analyze_document.call_count == 0
 
@@ -1751,7 +1754,7 @@ async def test_scenario_23_production_upload_revalidates_related_source() -> Non
             background_tasks=BackgroundTasks(),
             patient_id=patient,
             file=UploadFile(
-                file=BytesIO(b"%PDF-1.7\n" + suffix),
+                file=BytesIO(synthetic_pdf(suffix.decode())),
                 filename="synthetic.pdf",
                 headers=Headers({"content-type": "application/pdf"}),
             ),
@@ -1815,9 +1818,10 @@ async def test_scenario_23_production_upload_revalidates_related_source() -> Non
                 "app.api.v2.pipeline_routes.get_document_storage",
                 return_value=storage,
             ),
+            scanner_patch(),
             patch(
-                "app.api.v2.pipeline_routes.append_audit_log_or_503",
-                AsyncMock(return_value=True),
+                "app.api.v2.pipeline_routes.enforce_current_clinical_capability",
+                AsyncMock(return_value=provider),
             ),
             patch(
                 "app.api.v2.pipeline_routes.current_audit_context",

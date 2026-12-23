@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
 import io
 import uuid
 
 import pytest
+from tests.helpers.provider_source import scanner_patch
 from botocore.exceptions import ClientError
 from pypdf import PdfWriter
 
@@ -46,7 +48,8 @@ class _MemoryS3:
         self.put_calls = 0
         self.delete_calls = 0
 
-    def head_object(self, *, Bucket: str, Key: str):
+    def head_object(self, *, Bucket: str, Key: str, ChecksumMode: str):
+        assert ChecksumMode == "ENABLED"
         try:
             return self.objects[(Bucket, Key)]
         except KeyError as exc:
@@ -59,11 +62,14 @@ class _MemoryS3:
             raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         self.objects[key] = {
             "Metadata": kwargs["Metadata"],
+            "ChecksumSHA256": kwargs["ChecksumSHA256"],
             "Body": kwargs["Body"],
             "ContentType": kwargs["ContentType"],
             "ServerSideEncryption": kwargs["ServerSideEncryption"],
             "SSEKMSKeyId": kwargs["SSEKMSKeyId"],
         }
+
+        return {}
 
     def delete_object(self, *, Bucket: str, Key: str):
         self.delete_calls += 1
@@ -112,6 +118,7 @@ def test_independent_pdf_page_count_and_fail_closed_inputs():
 
 
 @pytest.mark.asyncio
+@scanner_patch()
 async def test_staging_is_sse_kms_idempotent_and_cleanup_is_repeatable():
     source = _pdf(3)
     s3 = _MemoryS3()
@@ -119,8 +126,8 @@ async def test_staging_is_sse_kms_idempotent_and_cleanup_is_repeatable():
     tenant = uuid.uuid4()
     attempt = uuid.uuid4()
     prepared = _prepared(source, tenant=tenant, attempt=attempt, document=uuid.uuid4())
-    first = await stager.stage(prepared)
-    second = await stager.stage(prepared)
+    first = await stager.stage(prepared, before_write=AsyncMock())
+    second = await stager.stage(prepared, before_write=AsyncMock())
     assert first.reused is False
     assert second.reused is True
     assert s3.put_calls == 1
@@ -135,6 +142,7 @@ async def test_staging_is_sse_kms_idempotent_and_cleanup_is_repeatable():
 
 
 @pytest.mark.asyncio
+@scanner_patch()
 async def test_conflicting_existing_staging_source_fails_closed():
     source = _pdf(3)
     s3 = _MemoryS3()
@@ -146,5 +154,61 @@ async def test_conflicting_existing_staging_source_fails_closed():
         "Metadata": {"source-sha256": "0" * 64}
     }
     with pytest.raises(TextractSourceStagingError) as error:
-        await stager.stage(prepared)
+        await stager.stage(prepared, before_write=AsyncMock())
     assert error.value.code == "ASYNC_PROVIDER_SOURCE_STAGING_CONFLICT"
+
+
+@pytest.mark.parametrize(
+    "failure", ["malicious", "unavailable", "mismatch", "changed", "revoked"]
+)
+async def test_stage_rejects_unsafe_or_revoked_source_before_put(failure):
+    from dataclasses import replace
+    from app.core.document_processing_gate import DelegatedClinicalTrustError
+    from app.services.patient_external_record_source_safety import (
+        MalwareScanOutcome,
+        PatientSourceSafetyError,
+    )
+    from tests.helpers.provider_source import SyntheticScanner
+
+    source = _pdf(2)
+    s3 = _MemoryS3()
+    prepared = _prepared(
+        source, tenant=uuid.uuid4(), attempt=uuid.uuid4(), document=uuid.uuid4()
+    )
+    scanner = SyntheticScanner(mismatch=failure == "mismatch")
+    guard = AsyncMock()
+    if failure == "changed":
+        prepared = replace(prepared, bytes_=_pdf(3))
+    if failure == "revoked":
+        guard.side_effect = DelegatedClinicalTrustError(
+            "DELEGATED_ERASURE_ACCESS_BLOCKED"
+        )
+    if failure in {"malicious", "unavailable"}:
+        scanner.outcome = MalwareScanOutcome[failure.upper()]
+    with (
+        scanner_patch(scanner),
+        pytest.raises(
+            DelegatedClinicalTrustError
+            if failure == "revoked"
+            else PatientSourceSafetyError
+        ),
+    ):
+        await _stager(source, s3).stage(prepared, before_write=guard)
+    assert scanner.calls == ([] if failure == "changed" else [source])
+    assert guard.await_count == (1 if failure == "revoked" else 0)
+    assert s3.put_calls == 0
+
+
+@scanner_patch()
+async def test_staging_reuse_does_not_trust_copied_metadata():
+    source = _pdf(2)
+    s3 = _MemoryS3()
+    stager = _stager(source, s3)
+    prepared = _prepared(
+        source, tenant=uuid.uuid4(), attempt=uuid.uuid4(), document=uuid.uuid4()
+    )
+    await stager.stage(prepared, before_write=AsyncMock())
+    s3.objects[prepared.location]["ChecksumSHA256"] = "wrong-checksum"
+    with pytest.raises(TextractSourceStagingError, match="STAGING_CONFLICT"):
+        await stager.stage(prepared, before_write=AsyncMock())
+    assert s3.put_calls == 1

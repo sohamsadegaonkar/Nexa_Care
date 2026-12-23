@@ -424,3 +424,34 @@ async def test_textract_logs_neither_extracted_value_nor_provider_payload(caplog
 def test_extractor_does_not_import_local_ml():
     assert "torch" not in sys.modules
     assert "transformers" not in sys.modules
+
+
+@pytest.mark.parametrize("adapter", ["remote", "aws_textract"])
+async def test_provider_retry_cannot_reuse_authority_after_revocation(adapter):
+    from app.core.document_processing_gate import DelegatedClinicalTrustError
+    from tests.helpers.provider_source import PDF
+
+    guard = AsyncMock(side_effect=DelegatedClinicalTrustError("PROFESSIONAL_SUSPENDED"))
+    if adapter == "remote":
+        client = AsyncMock()
+        client.post.side_effect = httpx.ReadTimeout("synthetic")
+        provider = RemoteExtractionProvider(remote_config(), client)
+        submit = client.post
+    else:
+        client = Mock()
+        client.analyze_document.side_effect = ClientError(
+            {"Error": {"Code": "ThrottlingException"}}, "AnalyzeDocument"
+        )
+        provider = AwsTextractExtractionProvider(
+            textract_config(max_attempts=2), client
+        )
+        submit = client.analyze_document
+    with (
+        patch("app.ai.extractor.asyncio.sleep", AsyncMock()),
+        pytest.raises(DelegatedClinicalTrustError, match="PROFESSIONAL_SUSPENDED"),
+    ):
+        await provider.extract_bytes(
+            PDF, mime_type="application/pdf", request_id="synthetic", before_retry=guard
+        )
+    guard.assert_awaited_once()
+    assert submit.call_count == 1
