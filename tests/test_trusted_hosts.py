@@ -27,7 +27,7 @@ def test_trusted_host_parsing_trims_whitespace() -> None:
     assert _trusted_hosts == ["localhost", "127.0.0.1", "testserver"]
 
 
-def test_health_accepts_testserver_and_rejects_untrusted_host() -> None:
+def test_health_accepts_testserver_and_rejects_untrusted_host(monkeypatch) -> None:
     redis = MagicMock()
     redis.ping = AsyncMock(return_value=True)
     connection = AsyncMock()
@@ -52,12 +52,16 @@ def test_health_accepts_testserver_and_rejects_untrusted_host() -> None:
     )
     running_task = MagicMock()
     running_task.done.return_value = False
-    app.state.audit_outbox_task = running_task
+    monkeypatch.setattr(app.state, "audit_outbox_task", running_task, raising=False)
+    ingestion = MagicMock()
+    ingestion.done.return_value = False
+    monkeypatch.setattr(app.state, "provider_ingestion_task", ingestion, raising=False)
     # Readiness now incorporates live worker-runtime health. Reset any state left by
     # earlier resilience unit tests so this test exercises trusted-host behavior
     # rather than cross-test process-global health history.
     record_worker_success("audit_outbox")
     record_worker_success("failure_quarantine")
+    record_worker_success("provider_ingestion")
     with (
         patch("app.main.get_async_redis_client", return_value=redis),
         patch("app.main.get_async_engine", return_value=engine),
@@ -72,6 +76,10 @@ def test_health_accepts_testserver_and_rejects_untrusted_host() -> None:
             client.get("/health", headers={"host": "untrusted.invalid"}).status_code
             == 400
         )
+        ingestion.done.return_value = True
+        stopped = client.get("/health")
+        assert stopped.status_code == 503
+        assert stopped.json()["detail"]["checks"]["workers"] == "unavailable"
 
 
 def test_preflight_uses_explicit_allowed_local_host() -> None:
