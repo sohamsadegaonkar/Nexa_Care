@@ -24,12 +24,14 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.core.dependencies import get_current_provider
+from app.core.dependencies import get_current_provider, get_scoped_session
+from app.services import provider_ingestion_worker as worker
 from app.main import app
 from app.models.patient_records import LabResult, TimelineEvent
 from app.models.pipeline import (
     DocumentStorage,
     ExtractionCandidateRecord,
+    ExtractionJob,
     ExtractionRoutingRecord,
 )
 from app.models.shards import NexaVault
@@ -119,10 +121,11 @@ async def _remove_commit_failure(
     await db.commit()
 
 
+@pytest.mark.parametrize("recover_dispatch", [False, True], ids=["inline", "worker-readback"])
 @pytest.mark.asyncio
 @scanner_patch()
 async def test_document_processing_http_to_human_adjudicated_clinical_record(
-    local_loop_services, monkeypatch
+    local_loop_services, monkeypatch, recover_dispatch
 ):
     """Qualify one complete synthetic document from HTTP upload to clinical truth."""
 
@@ -177,6 +180,14 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
     async def db_override():
         async with factory() as db:
             yield db
+
+    if recover_dispatch:
+        async def lost_dispatch(job_id):
+            # Simulate process exit after acceptance but before the fast dispatch.
+            return None
+
+        monkeypatch.setattr("app.api.v2.pipeline_routes._run_extraction_job", lost_dispatch)
+        monkeypatch.setattr("app.services.consent_engine.get_consent_redis_client", lambda: redis)
 
     app.dependency_overrides[get_current_provider] = lambda: provider
     app.dependency_overrides[get_db_session] = db_override
@@ -244,6 +255,17 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
             upload_body = upload.json()
             job_id = uuid.UUID(upload_body["job_id"])
             assert upload_body["duplicate"] is False
+
+            if recover_dispatch:
+                assert provider_seam.calls == 0
+                # Isolate the worker from unrelated jobs in the shared CI database.
+                due = worker.due_jobs
+                monkeypatch.setattr(worker, "due_jobs", lambda: due().where(ExtractionJob.id == job_id))
+                async with factory() as recovery_db:
+                    assert await worker.recover_one(recovery_db)
+                async with factory() as next_db:
+                    assert await next_db.scalar(worker.due_jobs()) is None
+                assert provider_seam.calls == 1
 
             # BackgroundTasks executes the real orchestrator; poll only as a bounded
             # guard for alternate ASGI servers that schedule it after the response.
@@ -413,6 +435,17 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
                     }
                 ],
             }
+            if recover_dispatch:
+                submission_body["fields"].append({
+                    "kind": "VITAL",
+                    "vital_type": "HEART_RATE",
+                    "reviewer_entered_value": 72.0,
+                    "normalized_value": 72.0,
+                    "unit": "beats/min",
+                    "effective_at": effective_at,
+                    "page_number": 0,
+                    "provenance_type": "HUMAN_TRANSCRIBED",
+                })
             submission = await client.post(
                 f"/api/v2/pipeline/adjudication-cases/{case_id}/submissions",
                 json=submission_body,
@@ -515,8 +548,9 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
             assert labs[0].value == "7.2"
             assert labs[0].source == "human_adjudicated"
             assert labs[0].confidence is None
-            assert len(events) == 1
-            assert events[0].source == "human_adjudicated"
+            assert len(events) == (2 if recover_dispatch else 1)
+            assert all(e.source == "human_adjudicated" for e in events)
+            assert len({e.event_ref_id for e in events}) == len(events)
             outbox_rows = (
                 (
                     await db.execute(
@@ -557,6 +591,16 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
             )
             assert raw == document_bytes
 
+        if recover_dispatch:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver",
+                headers={**client_default_headers, "X-Consent-Token": token},
+            ) as reader:
+                await _check_combined_history(
+                    reader, redis, request_data, {str(e.event_ref_id) for e in events}, monkeypatch
+                )
+                assert provider_seam.calls == 1
+
         # Drain this run's durable audit records so the shared disposable
         # database remains clean for the next qualification invocation.
         async with factory() as db:
@@ -589,3 +633,71 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
         app.dependency_overrides.pop(get_db_session, None)
         storage_root.cleanup()
         reset_trusted_audit_scope(audit_token)
+
+
+async def _check_combined_history(client, redis, upload_grant, expected, monkeypatch):
+    """Read through HTTP with a separate routine capability and a scoped patient session."""
+    patient = upload_grant["patient_id"]
+    doctor_path = f"/api/v2/patient/{patient}"
+    own_path = "/api/v2/patient/me"
+    # The upload token is live but does not authorize clinical reads.
+    denied = await client.get(f"{doctor_path}/timeline")
+    assert denied.status_code == 403
+    read_id = str(uuid.uuid4())
+    read_key = f"consent_request:{read_id}"
+    grant = dict(upload_grant, request_id=read_id, purpose="treatment", scope="clinical")
+    await redis.set(read_key, json.dumps(grant), ex=600)
+    try:
+        token, _ = await issue_from_approved_request(request_data=grant)
+        client.headers["X-Consent-Token"] = token
+        wrong = await client.get(f"/api/v2/patient/{uuid.uuid4()}/timeline")
+        assert wrong.status_code == 403
+        summary = await client.get(f"{doctor_path}/summary")
+        assert summary.status_code == 200
+        assert summary.json()["pii"]["patient_name"] == "[REDACTED]"
+        await _read_both_pages(client, doctor_path, expected, doctor=True)
+        await invalidate_request(read_id)
+        revoked = await client.get(f"{doctor_path}/timeline")
+        assert revoked.status_code == 403
+        assert "HbA1c" not in revoked.text
+    finally:
+        await invalidate_request(read_id)
+        await redis.delete(read_key)
+
+    # No provider credentials on patient requests. Only the session issuer is
+    # substituted. The self-access gate, audit and database queries still run.
+    client.headers.clear()
+    with monkeypatch.context() as scoped:
+        scoped.setitem(app.dependency_overrides, get_scoped_session, lambda: patient)
+        await _read_both_pages(client, own_path, expected, doctor=False)
+        scoped.setitem(app.dependency_overrides, get_scoped_session, lambda: str(uuid.uuid4()))
+        unrelated = await client.get(f"{own_path}/timeline")
+        assert unrelated.status_code == 200
+        assert unrelated.json()["events"] == []
+
+
+async def _read_both_pages(client, path, expected, *, doctor):
+    events = []
+    cursor = None
+    for page in range(2):
+        headers = {}
+        params = {"limit": "1"}
+        if cursor:
+            if doctor:
+                headers["X-Page-Cursor"] = cursor
+            else:
+                params["cursor"] = cursor
+        response = await client.get(f"{path}/timeline", headers=headers, params=params)
+        assert response.status_code == 200
+        assert "no-store" in response.headers["cache-control"]
+        data = response.json()
+        [event] = data["events"]
+        assert event["source"] == "human_adjudicated"
+        assert event["confidence"] is None
+        assert event["record_id"] == (None if doctor else event["event_id"])
+        assert "storage_ref" not in response.text
+        events.append(event)
+        cursor = data["next_cursor"]
+        assert bool(cursor) == (page == 0)
+    assert {event["event_id"] for event in events} == expected
+    assert {event["event_type"] for event in events} == {"LAB_RESULT", "VITALS"}
