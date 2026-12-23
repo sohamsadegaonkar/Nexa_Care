@@ -345,7 +345,6 @@ def test_commit_rejects_high_risk_auto_approved_field(
             "app.core.consent_gate",
             "app.api.v2.pipeline_routes",
             "app.observability.audit_ledger",
-            "app.services.pipeline_orchestrator",
         ):
             stack.enter_context(
                 patch(f"{mod}.append_audit_log_or_503", return_value=None)
@@ -370,7 +369,7 @@ def test_commit_rejects_high_risk_auto_approved_field(
                 return_value=None,
             )
         )
-        stack.enter_context(
+        ingest = stack.enter_context(
             patch(
                 "app.api.v2.pipeline_routes.ingest_extracted_fields",
                 new_callable=AsyncMock,
@@ -403,11 +402,14 @@ def test_commit_rejects_high_risk_auto_approved_field(
             },
             headers={"X-Consent-Token": "t"},
         )
-        # The commit endpoint should reject this — either 400 or 409
-        assert resp.status_code in (400, 409), (
+        assert resp.status_code == 400, (
             f"auto_approved HIGH_RISK field should be rejected at commit, "
             f"got {resp.status_code}: {resp.text}"
         )
+        assert resp.json()["detail"]["error_code"] == (
+            "CLIENT_SUPPLIED_COMMIT_FIELDS_FORBIDDEN"
+        )
+        ingest.assert_not_called()
 
 
 def test_commit_rejects_critical_risk_auto_approved_field(
@@ -449,7 +451,6 @@ def test_commit_rejects_critical_risk_auto_approved_field(
             "app.core.consent_gate",
             "app.api.v2.pipeline_routes",
             "app.observability.audit_ledger",
-            "app.services.pipeline_orchestrator",
         ):
             stack.enter_context(
                 patch(f"{mod}.append_audit_log_or_503", return_value=None)
@@ -474,7 +475,7 @@ def test_commit_rejects_critical_risk_auto_approved_field(
                 return_value=None,
             )
         )
-        stack.enter_context(
+        ingest = stack.enter_context(
             patch(
                 "app.api.v2.pipeline_routes.ingest_extracted_fields",
                 new_callable=AsyncMock,
@@ -507,7 +508,11 @@ def test_commit_rejects_critical_risk_auto_approved_field(
             },
             headers={"X-Consent-Token": "t"},
         )
-        assert resp.status_code in (400, 409), (
+        assert resp.status_code == 400, (
             f"auto_approved CRITICAL_RISK field should be rejected, "
             f"got {resp.status_code}: {resp.text}"
         )
+        assert resp.json()["detail"]["error_code"] == (
+            "CLIENT_SUPPLIED_COMMIT_FIELDS_FORBIDDEN"
+        )
+        ingest.assert_not_called()

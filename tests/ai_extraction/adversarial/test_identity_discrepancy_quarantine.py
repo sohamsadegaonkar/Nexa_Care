@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from tests.helpers.provider_source import PDF, PDF_HASH, scanner_patch
 from fastapi import HTTPException
 from starlette.requests import Request
 
@@ -154,8 +155,8 @@ def _job_and_document():
         uploader_id="40000000-0000-4000-8000-000000000004",
         storage_ref="local-test://identity-document",
         content_type="application/pdf",
-        size=128,
-        content_hash="a" * 64,
+        size=len(PDF),
+        content_hash=PDF_HASH,
         uploaded_at=NOW,
     )
     job = ExtractionJob(
@@ -176,6 +177,7 @@ def _job_and_document():
     return job, document
 
 
+@scanner_patch()
 async def _run_pipeline(
     extracted: ExtractedMedicalDocument,
     *,
@@ -200,7 +202,7 @@ async def _run_pipeline(
         db_results.append(job)
     db = _DB(db_results)
 
-    storage = SimpleNamespace(get_document_bytes=AsyncMock(return_value=b"%PDF-1.7"))
+    storage = SimpleNamespace(get_document_bytes=AsyncMock(return_value=PDF))
     extractor = _FixtureDemoProvider(extracted)
 
     async def decrypt(_patient_id, field_name, _encrypted, _db):
@@ -241,7 +243,6 @@ async def _run_pipeline(
         )
 
     route_mock = AsyncMock(side_effect=route)
-    append_audit = AsyncMock(return_value=True)
     enqueue_audit = AsyncMock(return_value=None)
     with (
         patch(
@@ -279,10 +280,6 @@ async def _run_pipeline(
             route_mock,
         ),
         patch(
-            "app.services.pipeline_orchestrator.append_audit_log_or_503",
-            append_audit,
-        ),
-        patch(
             "app.services.pipeline_orchestrator.enqueue_audit_event",
             enqueue_audit,
         ),
@@ -300,7 +297,6 @@ async def _run_pipeline(
         kms=kms,
         route=route_mock,
         decisions=decisions,
-        append_audit=append_audit,
         enqueue_audit=enqueue_audit,
     )
 
@@ -338,8 +334,9 @@ async def test_scenario_8_identity_discrepancy_is_encrypted_quarantined_and_idem
     assert run.job.attempt_count == 1
     assert run.extractor.extract_bytes.await_count == 1
     assert run.route.await_count == 1
-    assert run.append_audit.await_count == 1
-    assert run.enqueue_audit.await_count == 1
+    assert [
+        call.kwargs["event_type"] for call in run.enqueue_audit.await_args_list
+    ] == ["EXTRACTION_JOB_STARTED", "EXTRACTION_JOB_ROUTED"]
     assert len(candidates) == 1
 
     candidate = candidates[0]
@@ -393,9 +390,7 @@ async def test_scenario_8_identity_discrepancy_is_encrypted_quarantined_and_idem
     }
     assert commit_db.added == []
 
-    audit_projection = repr(
-        (run.append_audit.await_args_list, run.enqueue_audit.await_args_list)
-    )
+    audit_projection = repr(run.enqueue_audit.await_args_list)
     emitted_logs = "\n".join(record.getMessage() for record in caplog.records)
     for sensitive_marker in (CANONICAL_NAME, WRONG_NAME):
         assert sensitive_marker not in audit_projection

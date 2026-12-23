@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 import pytest
+from tests.helpers.provider_source import PDF, scanner_patch
 import pytest_asyncio
 from unittest.mock import AsyncMock
 from cryptography.hazmat.primitives import hashes, serialization
@@ -419,6 +420,7 @@ async def local_loop_services(monkeypatch):
 
 
 @pytest.mark.asyncio
+@scanner_patch()
 async def test_local_postgres_redis_full_loop(local_loop_services, monkeypatch):
     """Run the maximum local clinical workflow without cloud dependencies."""
     factory, redis, prefix = local_loop_services
@@ -436,7 +438,7 @@ async def test_local_postgres_redis_full_loop(local_loop_services, monkeypatch):
     challenge_request = f"{prefix}{uuid.uuid4()}"
     challenge_nonce = f"{prefix}{uuid.uuid4().hex}"
     storage_root = tempfile.TemporaryDirectory(prefix="nexa-qual-doc-")
-    document_bytes = b"%PDF-qualification-synthetic-document%"
+    document_bytes = PDF
     storage = None
     stored_document = None
 

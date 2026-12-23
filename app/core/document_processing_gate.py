@@ -9,12 +9,17 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.pipeline import ExtractionJob
+from app.models.pipeline import ExtractionJob, ExtractionProviderJobRecord
 from app.models.provider_context import ProviderContext
 from app.observability.audit_ledger import append_audit_log_or_503
 from app.security.audit_context import AuditContext, AuditDomain, current_audit_context
 from app.security.document_processing_policy import DocumentProcessingOperation
 from app.security.clinical_policy import CLINICAL_CONTACT_ASSURANCE_POLICY
+from app.security.erasure_registry import (
+    ErasureRegistryUnavailable,
+    _PatientErasedSignal,
+    check_erasure_registry,
+)
 from app.security.provider_capabilities import ClinicalCapability
 from app.services.approved_access_capability import (
     ApprovedAccessCapability,
@@ -54,7 +59,12 @@ class DelegatedClinicalTrustQuarantineUnavailable(RuntimeError):
 
 
 async def quarantine_delegated_clinical_trust_denial(
-    *, db: AsyncSession, job_id: UUID, error_code: str
+    *,
+    db: AsyncSession,
+    job_id: UUID,
+    error_code: str,
+    expected_attempt: int | None = None,
+    reconciliation_claim: tuple[UUID, int] | None = None,
 ) -> ExtractionJob:
     """Atomically quarantine a delegated workflow and its denial outbox event.
 
@@ -73,6 +83,25 @@ async def quarantine_delegated_clinical_trust_denial(
         raise DelegatedClinicalTrustQuarantineUnavailable(
             "DELEGATED_CLINICAL_TRUST_JOB_UNAVAILABLE"
         )
+    if reconciliation_claim is not None:
+        # The callback may have waited for a remote scanner past its claim.
+        # Fence the denial in this transaction, after the rollback above.
+        attempt_id, version = reconciliation_claim
+        owned = await db.scalar(
+            select(ExtractionProviderJobRecord.id)
+            .where(
+                ExtractionProviderJobRecord.id == attempt_id,
+                ExtractionProviderJobRecord.job_id == job_id,
+                ExtractionProviderJobRecord.job_attempt_number == expected_attempt,
+                ExtractionProviderJobRecord.status == "RECONCILING",
+                ExtractionProviderJobRecord.version == version,
+            )
+            .with_for_update()
+        )
+        if owned is None or job.attempt_count != expected_attempt:
+            raise DelegatedClinicalTrustQuarantineUnavailable(
+                "DELEGATED_ATTEMPT_SUPERSEDED"
+            )
     if job.status == "quarantined":
         # Quarantine is a first-cause terminal disposition.  Because the row
         # and its required outbox event are committed in one transaction, a
@@ -85,6 +114,13 @@ async def quarantine_delegated_clinical_trust_denial(
                 "DELEGATED_CLINICAL_TRUST_QUARANTINE_INTEGRITY_FAILURE"
             )
         return job
+    if expected_attempt is not None and (
+        job.attempt_count != expected_attempt
+        or job.status not in DELEGATED_PROCESSING_JOB_STATES
+    ):
+        raise DelegatedClinicalTrustQuarantineUnavailable(
+            "DELEGATED_ATTEMPT_SUPERSEDED"
+        )
     job.status = "quarantined"
     job.error_code = error_code
     job.retryable = False
@@ -190,6 +226,15 @@ async def recheck_delegated_document_processing_trust(*, job, db: AsyncSession) 
             if result.denial_code is not None
             else "DELEGATED_CLINICAL_TRUST_DENIED"
         )
+
+    try:
+        await check_erasure_registry(str(job.patient_id), db)
+    except _PatientErasedSignal as exc:
+        raise DelegatedClinicalTrustError("DELEGATED_ERASURE_ACCESS_BLOCKED") from exc
+    except ErasureRegistryUnavailable as exc:
+        raise DelegatedClinicalTrustError(
+            "DELEGATED_ERASURE_REGISTRY_UNAVAILABLE"
+        ) from exc
 
 
 async def authorize_document_processing(

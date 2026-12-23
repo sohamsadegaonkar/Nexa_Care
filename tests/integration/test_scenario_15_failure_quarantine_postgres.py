@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 import pytest
+from tests.helpers.provider_source import PDF, PDF_HASH, scanner_patch
 import pytest_asyncio
 from redis.asyncio import Redis
 from sqlalchemy import func, select, text
@@ -132,7 +133,7 @@ class _AlwaysRetryableFailureProvider(DemoExtractionProvider):
     async def extract_bytes(
         self, document_bytes: bytes, *, mime_type: str, request_id: str
     ):
-        assert document_bytes == b"synthetic-scenario-15-document"
+        assert document_bytes == PDF
         assert mime_type == "application/pdf"
         assert request_id
         self.calls += 1
@@ -159,7 +160,7 @@ class _SyntheticDocumentStorage:
         assert storage_ref.startswith("scenario-15-")
         assert tenant_id
         assert patient_id
-        return b"synthetic-scenario-15-document"
+        return PDF
 
 
 def _reviewer(tenant_id: uuid.UUID) -> ProviderContext:
@@ -249,6 +250,7 @@ async def _attempt_snapshot(db, job_id: uuid.UUID) -> list[tuple[object, ...]]:
 
 
 @pytest.mark.asyncio
+@scanner_patch()
 async def test_scenario_15_retry_exhaustion_escalates_to_manual_disposition_without_clinical_commit(
     local_scenario_15_services, monkeypatch
 ):
@@ -302,8 +304,8 @@ async def test_scenario_15_retry_exhaustion_escalates_to_manual_disposition_with
                     uploader_id="synthetic-uploader",
                     storage_ref=f"scenario-15-{document_id}",
                     content_type="application/pdf",
-                    size=32,
-                    content_hash=uuid.uuid4().hex * 2,
+                    size=len(PDF),
+                    content_hash=PDF_HASH,
                     original_filename=None,
                     upload_purpose="qualification",
                     consent_session_id=request_id,
@@ -357,6 +359,11 @@ async def test_scenario_15_retry_exhaustion_escalates_to_manual_disposition_with
                     assert counts["decisions"] == 0
                     assert counts["routing"] == 0
                     baseline = counts
+                    # A direct dispatch cannot bypass the durable retry schedule.
+                    early = await process_extraction_job(str(job_id), db)
+                    assert early["idempotent"] and provider.calls == attempt_number
+                    job.completed_at -= timedelta(minutes=10)
+                    await db.commit()
                     assert not await db.scalar(
                         select(func.count())
                         .select_from(ExtractionFailureQuarantineRecord)

@@ -1,7 +1,7 @@
 """Canonical disposable HTTP document-processing qualification.
 
 This is intentionally opt-in through the shared real PostgreSQL/Redis fixture.
-Only the deterministic provider seam is synthetic; upload, storage, routing,
+The OCR provider and scanner are synthetic. Upload, storage, routing,
 adjudication, clinical persistence, and audit boundaries remain production code.
 """
 
@@ -18,6 +18,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from tests.helpers.provider_source import SyntheticScanner, scanner_patch
 from pypdf import PdfWriter
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -119,6 +120,7 @@ async def _remove_commit_failure(
 
 
 @pytest.mark.asyncio
+@scanner_patch()
 async def test_document_processing_http_to_human_adjudicated_clinical_record(
     local_loop_services, monkeypatch
 ):
@@ -300,6 +302,30 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
             # Source retrieval is authorized and returns exact production bytes.
             assert source.status_code == 200, source.text
             assert source.content == document_bytes
+
+            # Revoke the actual Redis capability between decoding and release.
+            class RevokingScanner(SyntheticScanner):
+                async def scan(self, data, *, content_hash, mime_type):
+                    clean = await super().scan(
+                        data, content_hash=content_hash, mime_type=mime_type
+                    )
+                    await invalidate_request(request_id)
+                    return clean
+
+            revoker = RevokingScanner()
+            with scanner_patch(revoker):
+                denied_source = await client.get(
+                    f"/api/v2/pipeline/jobs/{job_id}/document",
+                    headers={"X-Consent-Token": token},
+                )
+            assert revoker.calls == [document_bytes]
+            assert denied_source.status_code == 403
+            assert document_bytes not in denied_source.content
+            assert denied_source.json()["detail"]["error_code"] == (
+                "DOCUMENT_PROCESSING_ACCESS_REQUIRED"
+            )
+            token, _ = await issue_from_approved_request(request_data=request_data)
+            client.headers["X-Consent-Token"] = token
 
             legacy_commit = await client.post(
                 f"/api/v2/pipeline/jobs/{job_id}/commit",
