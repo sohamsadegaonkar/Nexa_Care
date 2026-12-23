@@ -108,7 +108,7 @@ interface PatientSummary {
     emergencyCategories?: string[]
     chronic_conditions: string[]
     active_conditions?: string[]
-    medication_history: MedicationEntry[]
+    medication_history?: MedicationEntry[]
     medication_history_has_more?: boolean
     latest_vitals: VitalEntry[]
     recent_labs?: LabResultEntry[]
@@ -452,7 +452,7 @@ export function PatientRecordViewerScreen() {
           chronic_conditions: data.clinical_summary?.chronic_conditions ?? [],
           medication_history: data.clinical_summary?.medication_history ??
             data.clinical_summary?.active_medications ?? data.clinical_summary?.current_medications ??
-            data.medications ?? [],
+            data.medications,
           medication_history_has_more: data.clinical_summary?.medication_history_has_more,
           latest_vitals: data.clinical_summary?.latest_vitals ?? (data as any).vitals ?? [],
           recent_labs: data.clinical_summary?.recent_labs ?? [],
@@ -1199,7 +1199,9 @@ export function PatientRecordViewerScreen() {
                   : 'Medication history'}
               </Paragraph>
             )}
-            {emergency ? null : medications.length === 0 ? (
+            {emergency ? null : !Array.isArray(medications) ? (
+              <Paragraph color="$color11">Medication history unavailable.</Paragraph>
+            ) : medications.length === 0 ? (
               <Paragraph color="$color11">No medication history recorded.</Paragraph>
             ) : (
               medications.map((m, i) => (
@@ -1209,6 +1211,7 @@ export function PatientRecordViewerScreen() {
                   borderRadius="$3"
                   padding="$3"
                   gap="$4"
+                  flexWrap="wrap"
                   alignItems="center"
                 >
                   <Text

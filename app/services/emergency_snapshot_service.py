@@ -97,11 +97,11 @@ async def _fetch_structured_snapshot(
         .where(Allergy.patient_id == patient_id)
         .order_by(Allergy.allergen, Allergy.id),
     )
-    medications = await _scalars_all(
+    # Retain the structured-record precedence check without loading medication
+    # names, doses or dates into an active-only emergency projection.
+    medication_presence = await _scalars_all(
         db_session,
-        select(Medication)
-        .where(Medication.patient_id == patient_id)
-        .order_by(Medication.prescribed_at.desc()),
+        select(Medication.id).where(Medication.patient_id == patient_id).limit(1),
     )
     vitals = await _scalars_all(
         db_session,
@@ -123,7 +123,7 @@ async def _fetch_structured_snapshot(
         .limit(20),
     )
 
-    if not any((allergies, medications, vitals, labs, timeline_events)):
+    if not any((allergies, medication_presence, vitals, labs, timeline_events)):
         return {}
 
     serialized_allergies = [
@@ -179,7 +179,7 @@ async def _fetch_structured_snapshot(
         )
     ]
     last_updated = _latest_timestamp(
-        [*allergies, *medications, *vitals, *labs, *timeline_events]
+        [*allergies, *vitals, *labs, *timeline_events]
     )
 
     return {

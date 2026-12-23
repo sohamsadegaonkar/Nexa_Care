@@ -26,9 +26,28 @@ export interface PatientRecordResponse {
   pii?: PatientDemographics
   clinical?: PatientClinicalData
   demographics?: PatientDemographics
-  medications?: string[]
-  allergies?: string[]
+  medications?: Array<string | { name: string; strength: string; frequency: string }>
+  allergies?: Array<string | { allergen: string; severity: string }>
   clinical_notes?: string[] | string
+}
+
+// The full-record API returns structured rows, while older records use strings.
+// Pick only display fields. IDs and storage references stay out of labels.
+export function recordHistoryLabels(record: PatientRecordResponse) {
+  const clinical = record.clinical
+  const meds = clinical?.medications ?? clinical?.prescriptions ?? record.medications ?? []
+  const allergies = clinical?.allergies ?? record.allergies ?? []
+  return {
+    medications: (Array.isArray(meds) ? meds : [meds]).map(row =>
+      typeof row === 'string'
+        ? row
+        : [row.name, row.strength, row.frequency].filter(Boolean).join(' · ')
+    ).filter(label => label?.trim()),
+    allergies: (Array.isArray(allergies) ? allergies : [allergies]).map(row => {
+      if (typeof row === 'string') return row
+      return row.severity ? `${row.allergen} (${row.severity})` : row.allergen
+    }).filter(label => label?.trim()),
+  }
 }
 
 export type PatientRecordErrorCode =

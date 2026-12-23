@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from 'react'
 
 import {
   fetchPatientRecord,
+  recordHistoryLabels,
   PatientRecordError,
   type PatientClinicalData,
   type PatientDemographics,
@@ -260,8 +261,7 @@ export function ProfileScreen({ patientId, workflowId }: ProfileScreenProps) {
   const patientName = demographics.name ?? demographics.patient_name
   const bloodType = demographics.bloodType ?? demographics.blood_type
   const contactInfo = demographics.contactInfo ?? demographics.contact_info ?? demographics.phone
-  const medications = asList(clinical.medications ?? clinical.prescriptions ?? record.medications)
-  const allergies = asList(clinical.allergies ?? record.allergies)
+  const { medications, allergies } = recordHistoryLabels(record)
   const recentDiagnoses = asList(
     clinical.recentDiagnoses ?? clinical.recent_diagnoses ?? clinical.diagnoses
   )

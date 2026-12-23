@@ -2,6 +2,7 @@ import React from 'react'
 import { fireEvent, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderWithTamagui } from '../../../../test/test-utils'
+import { recordHistoryLabels } from '../../api/patient'
 import { NexaApiClient } from '../../utils/apiClient'
 import PatientHealthHome from './PatientHealthHome'
 import PatientRecordsScreen from './PatientRecordsScreen'
@@ -102,6 +103,16 @@ describe('PatientLongitudinalRecords UX Suite', () => {
       expect(screen.getByText('BP')).toBeTruthy()
       expect(screen.getByText('120/80 mmHg')).toBeTruthy()
       expect(screen.getByText('HbA1c')).toBeTruthy()
+    })
+
+    it('formats structured history and preserves repeated allergies and legacy text', () => {
+      const entry = { allergen: 'Synthetic', severity: 'severe', id: 'internal-id' }
+      const result = recordHistoryLabels({
+        allergies: [entry, entry, 'Legacy allergy'],
+        medications: [{ name: 'Past entry', strength: '5 mg', frequency: 'daily' }],
+      })
+      expect(result.allergies).toEqual(['Synthetic (severe)', 'Synthetic (severe)', 'Legacy allergy'])
+      expect(result.medications).toEqual(['Past entry · 5 mg · daily'])
     })
 
     it('renders the new summary fields and every allergy beyond twenty', async () => {
