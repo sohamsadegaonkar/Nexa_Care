@@ -36,7 +36,7 @@ from app.core.document_processing_gate import (
     recheck_delegated_document_processing_trust,
 )
 from app.services.patient_external_record_source_safety import PatientSourceSafetyError
-from app.services.provider_ingestion_worker import LeaseLost
+from app.services.provider_ingestion_worker import LeaseLost, authorized_source_query
 from app.services.provider_job_lifecycle import (
     ProviderJobLifecycleError,
     ProviderJobStatus,
@@ -371,6 +371,7 @@ async def start_async_provider_attempt(
     async def before_write() -> None:
         await assert_owner()
         await before_provider_submission()
+        await assert_owner()
 
     try:
         staged = await stager.stage(prepared, before_write=before_write)
@@ -396,7 +397,8 @@ async def start_async_provider_attempt(
     await assert_owner()
     try:
         await before_provider_submission()
-    except DelegatedClinicalTrustError:
+        await assert_owner()
+    except (DelegatedClinicalTrustError, PatientSourceSafetyError):
         await assert_owner(lock=True)
         await _mark_pre_submission_denial(
             db,
@@ -502,28 +504,44 @@ def make_textract_reconciliation_callback(
                 row.job_attempt_number,
             )
 
-            async def current_claim() -> None:
-                active = await db.scalar(
-                    select(ExtractionProviderJobRecord.id)
-                    .join(
-                        ExtractionJob,
-                        ExtractionJob.id == ExtractionProviderJobRecord.job_id,
-                    )
-                    .where(
-                        ExtractionProviderJobRecord.id == attempt_id,
-                        ExtractionProviderJobRecord.status
-                        == ProviderJobStatus.RECONCILING.value,
-                        ExtractionProviderJobRecord.version == claim.claimed_version,
-                        ExtractionJob.status == "extracting",
-                        ExtractionJob.attempt_count == attempt_number,
-                    )
-                )
-                if active is None:
+            prepared: PreparedTextractSource | None = None
+
+            # Capture the grant before any awaits or rollback can expire ORM state.
+            binding = authorized_source_query(job, attempt_number)
+            query = binding.join_from(
+                ExtractionJob,
+                ExtractionProviderJobRecord,
+                ExtractionProviderJobRecord.job_id == ExtractionJob.id,
+            ).where(
+                ExtractionProviderJobRecord.id == attempt_id,
+                ExtractionProviderJobRecord.status
+                == ProviderJobStatus.RECONCILING.value,
+                ExtractionProviderJobRecord.version == claim.claimed_version,
+            )
+
+            async def verify_ownership() -> None:
+                # The denial transaction locks the parent and checks the claim
+                # version separately. The grant must still match as well.
+                if (await db.execute(binding.with_for_update())).one_or_none() is None:
                     raise LeaseLost
+
+            async def current_claim() -> None:
                 await recheck_delegated_document_processing_trust(job=job, db=db)
+                # Reconciliation owns a versioned claim, independent of the
+                # expired local lease. Validate it after the last trust check.
+                source = (await db.execute(query)).one_or_none()
+                if source is None:
+                    raise LeaseLost
+                if prepared is not None and (
+                    source.content_hash != prepared.content_hash
+                    or source.content_type != prepared.content_type
+                ):
+                    raise PatientSourceSafetyError(
+                        "SOURCE_INTEGRITY_MISMATCH", retryable=False
+                    )
 
             try:
-                await recheck_delegated_document_processing_trust(job=job, db=db)
+                await current_claim()
                 if row.provider_job_id:
                     return await provider.check_status(
                         provider_job_id=row.provider_job_id
@@ -574,6 +592,7 @@ def make_textract_reconciliation_callback(
                     error_code=exc.code,
                     expected_attempt=attempt_number,
                     reconciliation_claim=(attempt_id, claim.claimed_version),
+                    verify_ownership=verify_ownership,
                 )
                 await _delete_staged_source_without_replacing_denial(
                     stager, tenant_id=tenant_id, provider_attempt_id=attempt_id

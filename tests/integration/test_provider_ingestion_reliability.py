@@ -590,3 +590,198 @@ async def test_original_rechecks_erasure_and_requires_success_audit(flow, monkey
         await flow.read(job_id)
     assert erased.value.status_code == 410
     audit.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "change", ["lease", "consent", "digest", "late_denial", "rebound_denial"]
+)
+async def test_submit_checks_current_binding_after_slow_authorization(flow, change):
+    job_id = uuid.UUID((await flow.upload())["job_id"])
+    flow.scanner.calls.clear()
+    changed = False
+
+    async def authorize(**kwargs):
+        nonlocal changed
+        if not flow.scanner.calls or changed:
+            return
+        # Another transaction supersedes this authorization while it is in flight.
+        async with flow.factory.begin() as other:
+            job = await other.get(ExtractionJob, job_id)
+            if change in {"lease", "late_denial"}:
+                job.processing_started_at -= 2 * worker.LEASE
+            elif change in {"consent", "rebound_denial"}:
+                job.consent_request_id = str(uuid.uuid4())
+            else:
+                document = await other.get(DocumentStorage, job.document_id)
+                document.content_hash = hashlib.sha256(synthetic_pdf("new")).hexdigest()
+        changed = True
+        if change in {"late_denial", "rebound_denial"}:
+            raise DelegatedClinicalTrustError("PROFESSIONAL_SUSPENDED")
+
+    flow.trust.side_effect = authorize
+    async with flow.factory() as db:
+        result = await pipeline.process_extraction_job(str(job_id), db)
+    assert changed
+    flow.ocr.assert_not_awaited()
+    if change == "digest":
+        assert result["status"] == "quarantined"
+        assert result["error_code"] == "SOURCE_INTEGRITY_MISMATCH"
+    else:
+        assert result["status"] == "lease_lost"
+        async with flow.factory() as db:
+            job = await db.get(ExtractionJob, job_id)
+            assert job.status == "extracting" and job.attempt_count == 1
+
+
+@pytest.mark.parametrize("change", ["none", "claim", "digest", "rebound_denial"])
+async def test_timeout_replay_fences_the_final_authorization(flow, monkeypatch, change):
+    from app.services import textract_async_runtime as runtime
+    from app.services.provider_job_lifecycle import ProviderReconciliationClaim
+    from tests.ai_extraction.test_textract_source_staging import (
+        _MemoryS3,
+        _pdf,
+        _stager,
+    )
+
+    source = _pdf(2)
+    job_id = uuid.UUID((await flow.upload(data=source))["job_id"])
+    s3 = _MemoryS3()
+    stager = _stager(source, s3)
+    remote_id = uuid.uuid4().hex
+    provider = SimpleNamespace(
+        start=AsyncMock(
+            side_effect=[
+                ProviderTimeoutError("synthetic"),
+                SimpleNamespace(provider_job_id=remote_id),
+            ]
+        )
+    )
+    async with flow.factory() as db:
+        job = await db.get(ExtractionJob, job_id)
+        job.status = "extracting"
+        job.attempt_count = 1
+        job.processing_started_at = datetime.now(timezone.utc)
+        document = await db.get(DocumentStorage, job.document_id)
+        document.storage_ref = "s3://pilot-bucket/synthetic.bin"
+        await db.flush()
+        row, prepared = await runtime.prepare_and_create_provider_attempt(
+            db,
+            stager=stager,
+            job_id=job_id,
+            tenant_id=job.tenant_id,
+            patient_id=job.patient_id,
+            source_document_id=job.document_id,
+            job_attempt_number=1,
+            before_source_retrieval=flow.trust,
+        )
+        first = await runtime.start_async_provider_attempt(
+            db,
+            provider_attempt_id=row.id,
+            prepared=prepared,
+            stager=stager,
+            provider=provider,
+            before_provider_submission=flow.trust,
+        )
+        assert first.status == "LOCAL_WAIT_EXPIRED"
+        row = await transition_provider_attempt(
+            db,
+            provider_attempt_id=row.id,
+            expected_version=row.version,
+            target_status="RECONCILING",
+        )
+        await db.commit()
+        claim = ProviderReconciliationClaim(
+            provider_attempt_id=row.id,
+            job_id=job_id,
+            provider_adapter=row.provider_adapter,
+            provider_contract_version=row.provider_contract_version,
+            provider_job_id=None,
+            client_request_token_digest=row.client_request_token_digest,
+            provider_request_fingerprint=row.provider_request_fingerprint,
+            claimed_version=row.version,
+            reconciliation_attempt_number=1,
+            reconciliation_deadline_at=row.reconciliation_deadline_at,
+        )
+    flow.scanner.calls.clear()
+
+    async def authorize(**kwargs):
+        if not flow.scanner.calls or change == "none":
+            return
+        async with flow.factory.begin() as other:
+            if change == "claim":
+                await bind_submitted_provider_job(
+                    other,
+                    provider_attempt_id=claim.provider_attempt_id,
+                    expected_version=claim.claimed_version,
+                    provider_job_id=remote_id,
+                )
+            elif change == "rebound_denial":
+                job = await other.get(ExtractionJob, job_id)
+                job.consent_request_id = str(uuid.uuid4())
+            else:
+                doc = await other.get(DocumentStorage, prepared.source_document_id)
+                doc.content_hash = hashlib.sha256(_pdf(3)).hexdigest()
+        if change == "rebound_denial":
+            raise DelegatedClinicalTrustError("PROFESSIONAL_SUSPENDED")
+
+    monkeypatch.setattr(
+        runtime, "recheck_delegated_document_processing_trust", authorize
+    )
+    replay = runtime.make_textract_reconciliation_callback(
+        session_factory=flow.factory, provider=provider, stager=stager
+    )
+    if change in {"claim", "rebound_denial"}:
+        with pytest.raises(worker.LeaseLost):
+            await replay(claim)
+        async with flow.factory() as db:
+            parent = await db.get(ExtractionJob, job_id)
+            assert parent.status == "extracting" and parent.error_code is None
+        provider.start.assert_awaited_once()
+        assert s3.delete_calls == 0
+        assert prepared.location in s3.objects
+    elif change == "digest":
+        outcome = await replay(claim)
+        assert outcome.outcome.value == "FAILED_TERMINAL"
+        provider.start.assert_awaited_once()
+        assert not s3.objects
+        async with flow.factory() as db:
+            parent = await db.get(ExtractionJob, job_id)
+            assert parent.status == "quarantined"
+            assert parent.error_code == "SOURCE_INTEGRITY_MISMATCH"
+    else:
+        outcome = await replay(claim)
+        assert outcome.provider_job_id == remote_id
+        original, retried = provider.start.await_args_list
+        assert original.kwargs == retried.kwargs
+        assert s3.delete_calls == 0
+    assert flow.scanner.calls == [source]
+    assert s3.put_calls == 1
+
+
+@pytest.mark.parametrize("outcome", ["return", "failure"])
+async def test_ocr_cannot_publish_or_retry_under_a_replaced_grant(flow, outcome):
+    job_id = uuid.UUID((await flow.upload())["job_id"])
+    replacement = str(uuid.uuid4())
+
+    async def replace_grant(*args, **kwargs):
+        async with flow.factory.begin() as other:
+            job = await other.get(ExtractionJob, job_id)
+            job.consent_request_id = replacement
+        if outcome == "failure":
+            raise ProviderTimeoutError("synthetic")
+        return object()  # must be rejected before result interpretation
+
+    flow.ocr.side_effect = replace_grant
+    async with flow.factory() as db:
+        result = await pipeline.process_extraction_job(str(job_id), db)
+        assert result["status"] == "lease_lost"
+        job = await db.get(ExtractionJob, job_id)
+        assert job.consent_request_id == replacement
+        assert job.status == "extracting"
+        assert not job.retryable and job.error_code is None
+        assert not await db.scalar(
+            select(ExtractionCandidateRecord.id).where(
+                ExtractionCandidateRecord.job_id == job_id
+            )
+        )
+    flow.ocr.assert_awaited_once()

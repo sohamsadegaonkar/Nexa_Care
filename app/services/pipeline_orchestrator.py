@@ -59,6 +59,7 @@ from app.models.shards import NexaVault
 from app.services.provider_ingestion_worker import (
     LEASE,
     LeaseLost,
+    authorized_source_query,
     check_failure_ownership,
     check_lease,
     due_jobs,
@@ -301,19 +302,6 @@ async def _persist_candidate_idempotently(
             raise ExtractionEvidenceInstanceCollision("EVIDENCE_INSTANCE_ID_COLLISION")
         return True
     return False
-
-
-async def _rollback_and_reload_job(
-    db: AsyncSession, job_uuid: uuid.UUID, attempt: int
-) -> ExtractionJob:
-    await db.rollback()
-    if _is_postgresql_session(db):
-        await check_failure_ownership(db, job_uuid, attempt)
-    return (
-        await db.execute(
-            select(ExtractionJob).where(ExtractionJob.id == job_uuid).with_for_update()
-        )
-    ).scalar_one()
 
 
 async def _assess_extracted_identity(
@@ -754,10 +742,29 @@ async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, A
 
     await db.commit()
 
-    async def authorize_attempt(*, lock: bool = False) -> None:
-        if _is_postgresql_session(db):
-            await check_lease(db, job_uuid, attempt_number, lock=lock)
-        await recheck_delegated_document_processing_trust(job=job, db=db)
+    # Bind query parameters once, before an error rollback expires ORM state.
+    source_query = (
+        authorized_source_query(job, attempt_number).where(
+            ExtractionJob.processing_started_at > func.clock_timestamp() - LEASE
+        )
+        if _is_postgresql_session(db)
+        else None
+    )
+
+    async def verify_ownership() -> None:
+        if source_query is not None:
+            await check_failure_ownership(db, job_uuid, attempt_number, source_query)
+
+    async def reload_for_failure() -> ExtractionJob:
+        await db.rollback()
+        await verify_ownership()
+        return (
+            await db.execute(
+                select(ExtractionJob)
+                .where(ExtractionJob.id == job_uuid)
+                .with_for_update()
+            )
+        ).scalar_one()
 
     try:
         document = (
@@ -775,6 +782,23 @@ async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, A
             or document.id != job.document_id
         ):
             raise DocumentStorageError("Document metadata unavailable")
+        original = (document.storage_ref, document.content_type, document.content_hash)
+
+        async def authorize_attempt(*, lock: bool = False) -> None:
+            if source_query is not None:
+                await check_lease(db, job_uuid, attempt_number)
+            await recheck_delegated_document_processing_trust(job=job, db=db)
+            if source_query is not None:
+                # Trust evaluation can await. Fence the operation after it returns.
+                query = source_query.with_for_update() if lock else source_query
+                current = (await db.execute(query)).one_or_none()
+                if current is None:
+                    raise LeaseLost
+                if tuple(current) != original:
+                    raise PatientSourceSafetyError(
+                        "SOURCE_INTEGRITY_MISMATCH", retryable=False
+                    )
+
         if async_multipage_eligible(
             provider=config.provider,
             enabled=getattr(config, "async_multipage_enabled", False),
@@ -1258,7 +1282,11 @@ async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, A
         raise
     except DelegatedClinicalTrustError as exc:
         quarantined = await quarantine_delegated_clinical_trust_denial(
-            db=db, job_id=job_uuid, error_code=exc.code, expected_attempt=attempt_number
+            db=db,
+            job_id=job_uuid,
+            error_code=exc.code,
+            expected_attempt=attempt_number,
+            verify_ownership=verify_ownership,
         )
         return {
             "job_id": str(quarantined.id),
@@ -1271,7 +1299,7 @@ async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, A
         # retry the worker, but it must never continue protected processing.
         raise
     except PatientSourceSafetyError as exc:
-        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
+        job = await reload_for_failure()
         job.retryable = exc.retryable and job.attempt_count < config.job_max_attempts
         job.status = "extraction_failed_retryable" if job.retryable else "quarantined"
         job.error_code = exc.code
@@ -1280,12 +1308,12 @@ async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, A
                 db, job=job, occurred_at=datetime.now(timezone.utc)
             )
     except EncryptionError:
-        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
+        job = await reload_for_failure()
         job.status = "validation_failed"
         job.error_code = "IDENTITY_VALIDATION_UNAVAILABLE"
         job.retryable = False
     except DocumentExtractionError as exc:
-        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
+        job = await reload_for_failure()
         await persist_provider_attempt_events(
             db,
             job=job,
@@ -1306,27 +1334,27 @@ async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, A
                 db, job=job, occurred_at=datetime.now(timezone.utc)
             )
     except DocumentStorageError:
-        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
+        job = await reload_for_failure()
         job.status = "extraction_failed_terminal"
         job.error_code = "DOCUMENT_STORAGE_UNAVAILABLE"
         job.retryable = False
     except TextractSourceStagingError as exc:
-        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
+        job = await reload_for_failure()
         job.status = "extraction_failed_terminal"
         job.error_code = exc.code
         job.retryable = False
     except ExtractionEvidenceInstanceCollision:
-        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
+        job = await reload_for_failure()
         job.status = "extraction_failed_terminal"
         job.error_code = "EVIDENCE_INSTANCE_ID_COLLISION"
         job.retryable = False
     except ExtractionAttemptEventCollision:
-        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
+        job = await reload_for_failure()
         job.status = "extraction_failed_terminal"
         job.error_code = "EXTRACTION_ATTEMPT_EVENT_COLLISION"
         job.retryable = False
     except Exception as exc:
-        job = await _rollback_and_reload_job(db, job_uuid, attempt_number)
+        job = await reload_for_failure()
         log_safe_exception(
             logger,
             exc,
