@@ -945,6 +945,22 @@ rg -n "logger\.exception|exc_info=True" app tests
 
 Search hits require review; their existence is not automatically a defect. A green mock suite is not PostgreSQL, Redis, KMS, object-storage, or device proof.
 
+### Provider object recovery audit visibility (25 December 2026)
+
+`PROVIDER_OBJECT_RECOVERY` records an internal storage operation under
+SEC-006, SEC-007, SEC-013 and SEC-021. Use a trusted audit scope and a
+stable idempotency key per recovery transition. Keep patient content, raw
+object keys, signed URLs and credentials out of the event. Registration
+grants no authority to delete objects or change retention.
+
+Even a successful recovery is excluded from patient access history before
+pagination and before provider identity lookup. A separate successful
+provider read must remain visible under the existing transparency rules.
+Keep the event in `tests/test_audit_event_coverage.py`. Check both the API
+filter in `tests/test_access_history.py` and the scoped ledger, replay and
+one-entry page in `tests/integration/test_runtime_postgres.py` when changing
+recovery or access history.
+
 ## 6. How to add or update a security finding
 
 1. Assign the next `SEC-###`.
