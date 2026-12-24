@@ -20,6 +20,17 @@ flow = provider_flow
 pytestmark = [pytest.mark.postgres, pytest.mark.integration]
 
 
+async def _recovery_events(db, tenant):
+    result = await db.execute(
+        text("""SELECT event_type, payload->>'status' FROM public.audit_outbox
+                WHERE tenant_id=:tenant AND event_type IN
+                    ('PROVIDER_OBJECT_RECOVERY', 'PROVIDER_OBJECT_RECOVERY_REQUESTED')
+                ORDER BY event_type"""),
+        {"tenant": str(tenant)},
+    )
+    return [tuple(row) for row in result]
+
+
 @pytest.mark.parametrize("mode", ["timeout", "crash", "late_success", "lost_ack"])
 async def test_sync_ambiguous_dispatch_only_one_start(flow, monkeypatch, mode):
     job_id = uuid.UUID((await flow.upload())["job_id"])
@@ -116,6 +127,8 @@ async def test_sync_ambiguous_dispatch_only_one_start(flow, monkeypatch, mode):
         "active_cleanup",
         "source_replaced",
         "lost_start_ack",
+        "invalid_start_ack",
+        "missing_start_ack",
         "lost_completion_ack",
         "expired_start",
     ],
@@ -167,16 +180,21 @@ async def test_recovery_drains_submitted_without_restarting(flow, monkeypatch, m
         monkeypatch.setattr(s3, "put_object", lost_ack)
     client.start_document_analysis.return_value = {"JobId": uuid.uuid4().hex}
     starts = {}
-    if mode in {"lost_start_ack", "expired_start"}:
+    replay_start = mode in {"lost_start_ack", "invalid_start_ack", "missing_start_ack"}
+    if replay_start or mode == "expired_start":
 
-        def accept_then_timeout(**kwargs):
+        def accept_then_lose_ack(**kwargs):
             token = kwargs["ClientRequestToken"]
             if token not in starts:
                 starts[token] = uuid.uuid4().hex
+                if mode == "invalid_start_ack":
+                    return {"JobId": "not a valid id"}
+                if mode == "missing_start_ack":
+                    return {}
                 raise TimeoutError("synthetic lost start receipt")
             return {"JobId": starts[token]}
 
-        client.start_document_analysis.side_effect = accept_then_timeout
+        client.start_document_analysis.side_effect = accept_then_lose_ack
     provider = AsyncTextractProvider(region="ap-south-1", client=client)
     monkeypatch.setattr(
         runtime, "recheck_delegated_document_processing_trust", flow.trust
@@ -308,7 +326,7 @@ async def test_recovery_drains_submitted_without_restarting(flow, monkeypatch, m
         await start
         assert row.status == (
             "LOCAL_WAIT_EXPIRED"
-            if mode in {"lost_start_ack", "expired_start"}
+            if replay_start or mode == "expired_start"
             else "SUBMITTED"
         )
         assert (
@@ -328,7 +346,9 @@ async def test_recovery_drains_submitted_without_restarting(flow, monkeypatch, m
                 )
         assert s3.delete_calls == 0 and prepared.location in s3.objects
 
-    max_attempts = 1 if mode == "lost_start_ack" else 3
+    if replay_start:
+        assert s3.delete_calls == 0 and prepared.location in s3.objects
+    max_attempts = 1 if replay_start else 3
 
     async def poll(status):
         async with flow.factory.begin() as db:
@@ -366,7 +386,7 @@ async def test_recovery_drains_submitted_without_restarting(flow, monkeypatch, m
             flow.factory, provider=provider, stager=stager
         )
 
-    if mode == "lost_start_ack":
+    if replay_start:
         provider = AsyncTextractProvider(region="ap-south-1", client=client)
         await poll("SUBMITTED")
         original, replay = client.start_document_analysis.call_args_list
@@ -469,6 +489,13 @@ async def test_recovery_drains_submitted_without_restarting(flow, monkeypatch, m
         async with flow.factory() as db:
             interrupted = await db.get(Attempt, attempt_id)
             assert interrupted.status == "FETCHING_RESULTS"
+            # Even a rollback after remote deletion leaves a committed request,
+            # while an expired owner never obtains one or publishes success.
+            assert await _recovery_events(db, flow.tenant) == (
+                [("PROVIDER_OBJECT_RECOVERY_REQUESTED", "STARTED")]
+                if mode == "restart"
+                else []
+            )
             assert (
                 interrupted.reconciliation_deadline_at > interrupted.next_reconcile_at
             )
@@ -541,9 +568,13 @@ async def test_recovery_drains_submitted_without_restarting(flow, monkeypatch, m
             ),
             {"tenant": str(flow.tenant)},
         ) == (0 if denied else 1)
+        assert await _recovery_events(db, flow.tenant) == [
+            ("PROVIDER_OBJECT_RECOVERY", "SUCCESS"),
+            ("PROVIDER_OBJECT_RECOVERY_REQUESTED", "STARTED"),
+        ]
     if mode == "lost_completion_ack":
         client.get_document_analysis.assert_not_called()
-    if mode == "lost_start_ack":
+    if replay_start:
         assert client.start_document_analysis.call_count == 2
         assert len(starts) == 1  # One remote job for the two identical API requests.
     else:
@@ -645,6 +676,8 @@ async def test_versioned_cleanup_rotates_failed_rows_after_grace(flow):
         "noncanonical_patient",
         "conflicting_status",
         "delete_failure",
+        "lost_delete_ack",
+        "request_failure",
         "erased",
         "concurrent",
         "referenced",
@@ -801,6 +834,32 @@ async def test_encrypted_archive_recovery_after_abrupt_exit(flow, monkeypatch, m
                 await enqueue(self, db, action)
 
             patch.setattr(ObjectReceipt, "audit", conflicting)
+        elif mode == "request_failure":
+            from app.services import provider_object_receipts as journal
+
+            enqueue = journal.enqueue_audit_event
+
+            async def reject_request(*args, **kwargs):
+                if kwargs["event_type"] == "PROVIDER_OBJECT_RECOVERY_REQUESTED":
+                    raise RuntimeError("synthetic unavailable audit")
+                await enqueue(*args, **kwargs)
+
+            patch.setattr(journal, "enqueue_audit_event", reject_request)
+        elif mode == "lost_delete_ack":
+            unlink = type(original).unlink
+
+            def delete_and_disconnect(path):
+                unlink(path)
+                raise ConnectionError("synthetic lost acknowledgement")
+
+            patch.setattr(type(original), "unlink", delete_and_disconnect)
+            assert (await sweep(dry_run=False))["held"] == 1
+            assert not original.exists()
+            assert (await receipt())["state"] == "stored"
+            async with flow.factory() as observer:
+                assert await _recovery_events(observer, flow.tenant) == [
+                    ("PROVIDER_OBJECT_RECOVERY_REQUESTED", "STARTED")
+                ]
         elif mode == "delete_failure":
             patch.setattr(
                 type(original),
@@ -819,6 +878,7 @@ async def test_encrypted_archive_recovery_after_abrupt_exit(flow, monkeypatch, m
             "noncanonical_patient",
             "conflicting_status",
             "delete_failure",
+            "request_failure",
         }:
             assert (await sweep(dry_run=False)).get("held", 0) >= 1
             assert original.exists()
@@ -856,6 +916,11 @@ async def test_encrypted_archive_recovery_after_abrupt_exit(flow, monkeypatch, m
             )
             == 1
         )
+    async with flow.factory() as observer:
+        assert await _recovery_events(observer, flow.tenant) == [
+            ("PROVIDER_OBJECT_RECOVERY", "SUCCESS"),
+            ("PROVIDER_OBJECT_RECOVERY_REQUESTED", "STARTED"),
+        ]
     assert not (await flow.upload())["duplicate"]
     assert len(flow.objects()) == 1
 
@@ -1211,3 +1276,38 @@ async def test_operational_audit_rejects_untrusted_fields(flow):
                 WHERE tenant_id IN (:tenant, :invalid)"""),
             {"tenant": str(flow.tenant), "invalid": invalid},
         )
+
+
+async def test_dead_letter_cleanup_request_blocks_retry(flow):
+    from app.services.provider_object_receipts import ARCHIVE, ObjectReceipt
+
+    receipt = ObjectReceipt(ARCHIVE, flow.tenant, uuid.uuid4())
+    async with flow.factory() as caller:
+        await receipt.request_cleanup(caller, "archive_cleanup")
+        await caller.rollback()
+
+    async with flow.factory.begin() as observer:
+        record = (
+            await observer.execute(
+                text("""SELECT id, patient_id, payload, idempotency_key
+                        FROM public.audit_outbox WHERE tenant_id=:tenant"""),
+                {"tenant": str(flow.tenant)},
+            )
+        ).one()
+        target = record.payload["target_id"]
+        assert target.startswith("provider-object:")
+        assert record.patient_id is None
+        assert str(flow.patient) not in str(record.payload)
+        assert record.payload["metadata"] == {
+            "operation": ARCHIVE,
+            "action": "archive_cleanup",
+        }
+        assert record.idempotency_key == f"{target}:archive_cleanup:requested"
+        await observer.execute(
+            text("UPDATE public.audit_outbox SET status='dead_letter' WHERE id=:id"),
+            {"id": record.id},
+        )
+
+    async with flow.factory() as retry:
+        with pytest.raises(ValueError, match="recovery audit unavailable"):
+            await receipt.request_cleanup(retry, "archive_cleanup")

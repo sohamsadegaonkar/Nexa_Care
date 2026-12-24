@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from dataclasses import dataclass
 
 from sqlalchemy import Integer, String, column, table, select, text, update, func
 from sqlalchemy.dialects.postgresql import JSONB, insert, UUID
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.security.audit_context import AuditContext, AuditDomain, derive_audit_partition
 from app.services.audit_outbox import enqueue_audit_event
@@ -110,7 +111,30 @@ class ObjectReceipt:
             raise ValueError("Provider object receipt missing")
 
     async def audit(self, db: AsyncSession, action: str) -> None:
-        """Record only a closed operational action, never the patient or source."""
+        """Publish completion only with the caller's successful transaction."""
+        await self._checked_audit(db, action, requested=False)
+
+    async def request_cleanup(self, db: AsyncSession, action: str) -> None:
+        """A remote DELETE or unlink cannot roll back with the receipt."""
+        if not isinstance(db.bind, AsyncEngine) or action == "retained":
+            raise ValueError("Independent recovery audit unavailable")
+        # Bound pool and row-lock waits. Never commit the caller's transaction
+        # or release its ownership locks to make the request durable.
+        async with asyncio.timeout(5):
+            async with AsyncSession(db.bind) as journal, journal.begin():
+                await self._checked_audit(journal, action, requested=True)
+            # Re-read after independent commit and lock through the side effect.
+            # A disappeared or dead-lettered request must not be recreated here.
+            await self._checked_audit(db, action, requested=True, verify_only=True)
+
+    async def _checked_audit(
+        self,
+        db: AsyncSession,
+        action: str,
+        *,
+        requested: bool,
+        verify_only: bool = False,
+    ) -> None:
         if (
             not isinstance(self.tenant, uuid.UUID)
             or not isinstance(self.resource, uuid.UUID)
@@ -127,18 +151,26 @@ class ObjectReceipt:
         target = "provider-object:" + namespace(
             f"{tenant}:{self.operation}:{self.resource}"
         )
-        key = f"{target}:{action}"
-        metadata = {"operation": self.operation, "action": action}
-        await enqueue_audit_event(
-            db,
-            audit_context=context,
-            actor_id="SYSTEM_PIPELINE",
-            event_type="PROVIDER_OBJECT_RECOVERY",
-            idempotency_key=key,
-            target_id=target,
-            patient_id=None,
-            metadata=metadata,
+        event = (
+            "PROVIDER_OBJECT_RECOVERY_REQUESTED"
+            if requested
+            else "PROVIDER_OBJECT_RECOVERY"
         )
+        status = "STARTED" if requested else "SUCCESS"
+        key = f"{target}:{action}" + (":requested" if requested else "")
+        metadata = {"operation": self.operation, "action": action}
+        if not verify_only:
+            await enqueue_audit_event(
+                db,
+                audit_context=context,
+                actor_id="SYSTEM_PIPELINE",
+                event_type=event,
+                idempotency_key=key,
+                target_id=target,
+                patient_id=None,
+                status=status,
+                metadata=metadata,
+            )
         # enqueue uses ON CONFLICT DO NOTHING. A conflicting or dead-lettered
         # entry cannot attest to this cleanup. Confirm it before any delete.
         row = (
@@ -153,13 +185,13 @@ class ObjectReceipt:
             row is None
             or row.status not in {"pending", "processing", "processed"}
             or row.actor_id != "SYSTEM_PIPELINE"
-            or row.event_type != "PROVIDER_OBJECT_RECOVERY"
+            or row.event_type != event
             or row.chain_partition != derive_audit_partition(context)
             or row.patient_id is not None
             or row.payload
             != {
                 "target_id": target,
-                "status": "SUCCESS",
+                "status": status,
                 "metadata": metadata,
                 "tenant_id": tenant,
                 "hospital_id": tenant,

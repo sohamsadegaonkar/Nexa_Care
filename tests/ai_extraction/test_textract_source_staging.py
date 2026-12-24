@@ -174,6 +174,7 @@ async def test_staging_is_sse_kms_idempotent_and_cleanup_is_repeatable():
         patch.object(module.ObjectReceipt, "read", AsyncMock(return_value=receipt)),
         patch.object(module.ObjectReceipt, "mark", AsyncMock()),
         patch.object(module.ObjectReceipt, "audit", AsyncMock()),
+        patch.object(module.ObjectReceipt, "request_cleanup", AsyncMock()) as request,
     ):
         from unittest.mock import Mock
 
@@ -204,6 +205,7 @@ async def test_staging_is_sse_kms_idempotent_and_cleanup_is_repeatable():
         assert not await stager.delete(
             db=db, tenant_id=tenant, provider_attempt_id=attempt
         )
+    request.assert_awaited_once_with(db, "stage_cleanup")
     assert s3.delete_calls == 1
 
 

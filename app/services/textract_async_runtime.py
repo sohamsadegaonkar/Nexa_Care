@@ -435,7 +435,9 @@ async def start_async_provider_attempt(
             provider_attempt_id=str(row.id),
         )
     except DocumentExtractionError as exc:
-        if not exc.retryable:
+        # A malformed or missing JobId can follow an accepted Start. Preserve
+        # the version for bounded reconciliation using the original token.
+        if not exc.retryable and not isinstance(exc, ProviderResponseError):
             await assert_owner(lock=True)
             await transition_provider_attempt(
                 db,

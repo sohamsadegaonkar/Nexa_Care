@@ -566,6 +566,8 @@ class TextractSourceStager:
             if dry_run:
                 return head is not None
             await receipt.audit(db, "stage_cleanup")
+            if head is not None:
+                await receipt.request_cleanup(db, "stage_cleanup")
             await check_erasure_registry(str(owner.patient_id), db)
             if (
                 owner.status == "VALIDATING_COMPLETE_RESULT"

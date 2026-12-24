@@ -1050,13 +1050,21 @@ expose operational activity as clinical access.
   system actor, an opaque non-patient target and a fixed operation/action pair.
   Exclude patient identifiers, clinical data, filenames, storage locations,
   secrets and OCR content. Never project recovery into patient access history.
-  Verify the transactional outbox entry before deletion. Missing, conflicting or
-  dead-lettered evidence blocks cleanup. A retry must converge on one audit event
-  per receipt and action, including after loss of a ledger acknowledgement.
+  Before physical deletion, independently commit a
+  `PROVIDER_OBJECT_RECOVERY_REQUESTED` outbox entry with status `STARTED`.
+  Apply the same trusted scope, opaque target, minimum metadata and internal-only
+  visibility to this request. It records intent and makes no claim of deletion.
+  Verify and lock the committed request and the transactional completion entry
+  before deleting. Missing, conflicting or dead-lettered evidence blocks cleanup.
+  Only commit `PROVIDER_OBJECT_RECOVERY` success with the receipt transition.
+  A retry must converge on one event of each kind per receipt and action,
+  including after a lost delete, database or ledger acknowledgement.
 - Persist dispatch identity before remote OCR. Quarantine ambiguous synchronous
   outcomes for reconciliation. Never restart them on lease expiry. For optional
   asynchronous processing, reuse the bound token and source within the permitted
-  window. Fence polling, complete result retrieval and durable handoff to the
+  window. A missing or invalid start acknowledgement cannot establish rejection.
+  Keep the staged version until reconciliation resolves the remote outcome or
+  places it on hold for manual review. Fence polling, retrieval and handoff to the
   owning parent. Recheck source integrity, current authority, consent, erasure
   and lease ownership at protected operations. Keep asynchronous multipage OCR
   off by default and clinical auto-commit disabled.

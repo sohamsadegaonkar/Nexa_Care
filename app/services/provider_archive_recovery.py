@@ -297,6 +297,8 @@ async def _reconcile(db, storage, record, *, dry_run):
     if dry_run:
         return "eligible" if generation else "absent"
     await receipt.audit(db, "archive_cleanup")
+    if generation:
+        await receipt.request_cleanup(db, "archive_cleanup")
     await check_erasure_registry(str(patient), db)
     if generation:
         await asyncio.to_thread(adapter, storage, key, record, remove=True)
