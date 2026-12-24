@@ -11,6 +11,7 @@ from sqlalchemy import Select, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models.pipeline import (
+    DocumentStorage,
     ExtractionJob as Job,
     ExtractionProviderJobRecord as Attempt,
 )
@@ -79,6 +80,39 @@ def due_jobs() -> Select[tuple[Job]]:
     )
 
 
+def authorized_source_query(
+    job: Job, attempt: int
+) -> Select[tuple[str, str, str | None]]:
+    """Read the current binding as scalars, independently of the ORM cache."""
+    return (
+        select(
+            DocumentStorage.storage_ref,
+            DocumentStorage.content_type,
+            DocumentStorage.content_hash,
+        )
+        .select_from(Job)
+        .join(DocumentStorage, DocumentStorage.id == Job.document_id)
+        .where(
+            Job.id == job.id,
+            Job.status == "extracting",
+            Job.attempt_count == attempt,
+            Job.tenant_id == job.tenant_id,
+            Job.patient_id == job.patient_id,
+            Job.document_id == job.document_id,
+            Job.authorization_provider_id == job.authorization_provider_id,
+            Job.consent_request_id == job.consent_request_id,
+            Job.authorization_initiated_at == job.authorization_initiated_at,
+            Job.authorization_authentication_method
+            == job.authorization_authentication_method,
+            Job.authorization_mfa_verified_at == job.authorization_mfa_verified_at,
+            Job.authorization_assurance_policy_version
+            == job.authorization_assurance_policy_version,
+            DocumentStorage.tenant_id == Job.tenant_id,
+            DocumentStorage.patient_id == Job.patient_id,
+        )
+    )
+
+
 async def check_lease(
     db: AsyncSession, job_id: uuid.UUID, attempt: int, *, lock: bool = False
 ) -> None:
@@ -94,9 +128,15 @@ async def check_lease(
 
 
 async def check_failure_ownership(
-    db: AsyncSession, job_id: uuid.UUID, attempt: int
+    db: AsyncSession,
+    job_id: uuid.UUID,
+    attempt: int,
+    source_query: Select[tuple[str, str, str | None]],
 ) -> None:
-    await check_lease(db, job_id, attempt, lock=True)
+    # Rollback released all locks. Verify the original grant and unexpired
+    # lease together, before writing a failure or authorizing another retry.
+    if (await db.execute(source_query.with_for_update())).one_or_none() is None:
+        raise LeaseLost
     # A lost acknowledgement can leave a durable provider submission behind.
     # Only a known failed submission permits the caller to fail its parent.
     active = select(Attempt.id).where(

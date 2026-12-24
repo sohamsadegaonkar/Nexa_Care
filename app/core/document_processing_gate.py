@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -65,6 +66,7 @@ async def quarantine_delegated_clinical_trust_denial(
     error_code: str,
     expected_attempt: int | None = None,
     reconciliation_claim: tuple[UUID, int] | None = None,
+    verify_ownership: Callable[[], Awaitable[None]] | None = None,
 ) -> ExtractionJob:
     """Atomically quarantine a delegated workflow and its denial outbox event.
 
@@ -83,6 +85,10 @@ async def quarantine_delegated_clinical_trust_denial(
         raise DelegatedClinicalTrustQuarantineUnavailable(
             "DELEGATED_CLINICAL_TRUST_JOB_UNAVAILABLE"
         )
+    if verify_ownership is not None:
+        # The rollback invalidated the earlier lease check. Recheck under
+        # the parent lock before a delayed denial can change this workflow.
+        await verify_ownership()
     if reconciliation_claim is not None:
         # The callback may have waited for a remote scanner past its claim.
         # Fence the denial in this transaction, after the rollback above.

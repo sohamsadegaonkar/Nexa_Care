@@ -32,6 +32,7 @@ from app.services.textract_async_runtime import make_textract_reconciliation_cal
 def _job(**overrides):
     values = {
         "id": uuid4(),
+        "document_id": uuid4(),
         "patient_id": uuid4(),
         "tenant_id": uuid4(),
         "authorization_provider_id": str(uuid4()),
@@ -151,6 +152,9 @@ class _ReconciliationResult:
     def scalar_one_or_none(self):
         return self._value
 
+    def one_or_none(self):
+        return self._value
+
 
 class _ReconciliationDb:
     def __init__(self, *values):
@@ -235,6 +239,7 @@ def test_reconciliation_denial_prevents_source_prepare(
         error_code=denial_code,
         expected_attempt=job.attempt_count,
         reconciliation_claim=(row.id, row.version),
+        verify_ownership=ANY,
     )
 
 
@@ -256,7 +261,9 @@ def test_status_only_reconciliation_never_prepares_or_reads_source() -> None:
         start=AsyncMock(), check_status=AsyncMock(return_value=expected)
     )
     callback = make_textract_reconciliation_callback(
-        session_factory=_ReconciliationSessionFactory(_ReconciliationDb(row, job)),
+        session_factory=_ReconciliationSessionFactory(
+            _ReconciliationDb(row, job, ("synthetic", "application/pdf", "a" * 64))
+        ),
         provider=provider,
         stager=stager,
     )
@@ -355,7 +362,11 @@ def test_sync_source_rechecks_immediately_before_read_and_denial_reads_nothing(
     extractor.extract_bytes.assert_not_awaited()
     assert db.added == []
     quarantine.assert_awaited_once_with(
-        db=db, job_id=job.id, error_code=denial_code, expected_attempt=1
+        db=db,
+        job_id=job.id,
+        error_code=denial_code,
+        expected_attempt=1,
+        verify_ownership=ANY,
     )
 
 
@@ -448,7 +459,11 @@ def test_sync_submit_rechecks_after_source_before_external_call(
     assert recheck.await_count == 3
     extractor.extract_bytes.assert_not_awaited()
     quarantine.assert_awaited_once_with(
-        db=ANY, job_id=job.id, error_code=denial_code, expected_attempt=1
+        db=ANY,
+        job_id=job.id,
+        error_code=denial_code,
+        expected_attempt=1,
+        verify_ownership=ANY,
     )
 
 
