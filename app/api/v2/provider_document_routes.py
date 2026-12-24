@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.consent_gate import require_consent
+from app.core.consent_gate import RecordReadRoute, require_consent
 from app.core.database import get_db_session
 from app.core.dependencies import require_clinical_capability
 from app.models.patient_external_record_import import PatientExternalRecordImport
@@ -31,7 +31,7 @@ from app.services.patient_external_record_lifecycle import (
     assert_patient_external_record_access_active,
 )
 
-router = APIRouter(prefix="/api/v2/provider/records", tags=["provider-record-documents"])
+router = APIRouter(route_class=RecordReadRoute, prefix="/api/v2/provider/records", tags=["provider-record-documents"])
 
 
 class ProviderDocumentItem(BaseModel):

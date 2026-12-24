@@ -1108,3 +1108,27 @@ and incomplete evidence preserves existing review/quarantine gates. No
 clinically verified or auto-committed claims. No production activation or
 reprocessing of identity quarantine. Provider benchmark and privacy/clinical
 review outstanding; current consent and identity policy unchanged.
+
+## Clinical read completion and erasure checks (25 December 2026)
+
+SEC-002, SEC-005, SEC-006, SEC-011, SEC-013 and SEC-021 apply to retained
+typed records as well as encrypted values. After existing authorization,
+check the canonical patient reference in the erasure registry before
+reading and again at response preparation. Registry errors block release.
+A request to append a clinical record must also pass the entry check.
+The document inventory must authorize the same patient header it queries.
+
+A provider consent check records an attempt. Only a prepared read can
+produce PATIENT_RECORD_READ_SUCCESS. Self reads remain excluded from
+provider history. Policy checks and clinical writes have their own events.
+Emergency and FHIR results require validated response models and durable
+audit before return. Success describes preparation, never network delivery.
+Erasure requests must not copy free-text reasons into the ledger. Missing
+tombstone evidence cannot produce a successful completion audit.
+
+Validate with synthetic signed consent, retained observations, a second
+transaction blocking a read in progress, registry and audit failures and
+real disposable PostgreSQL and Redis. No changes to retention, destruction
+authority, emergency categories, consent grants, evidence disclosure or
+deployment. A final check cannot revoke bytes already released. Deployment,
+backup restore and cloud key destruction require independent qualification.

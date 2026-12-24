@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v2.patient_external_record_routes import (
     router as patient_external_record_router,
 )
+from app.core.consent_gate import require_record_access_active
 from app.core.database import get_db_session
 from app.core.dependencies import (
     require_clinical_capability,
@@ -275,7 +276,16 @@ async def get_emergency_summary(
             detail={"error_code": "BREAK_GLASS_CAPABILITY_REQUIRED"},
         )
 
-    audit_success = await append_audit_log_or_503(
+    await require_record_access_active(db, str(patient_id), provider.actor_uid)
+    summary = await build_emergency_summary(patient_id, categories, db)
+    response = EmergencySummaryResponse(
+        patient_id=summary.patient_id,
+        categories=summary.categories,
+        retrieved_at=summary.retrieved_at.isoformat(),
+    )
+    await require_record_access_active(db, str(patient_id), provider.actor_uid)
+    # This helper returns None on success and raises on durability failure.
+    await append_audit_log_or_503(
         audit_context=current_audit_context(AuditDomain.PATIENT_RECORD),
         actor_uid=provider.actor_uid,
         event_type="BREAK_GLASS_EMERGENCY_SUMMARY_ACCESSED",
@@ -290,18 +300,7 @@ async def get_emergency_summary(
             "categories": [c.value for c in categories],
         },
     )
-    if not audit_success:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Audit ledger write failed; emergency summary access aborted.",
-        )
-
-    summary = await build_emergency_summary(patient_id, categories, db)
-    return EmergencySummaryResponse(
-        patient_id=summary.patient_id,
-        categories=summary.categories,
-        retrieved_at=summary.retrieved_at.isoformat(),
-    )
+    return response
 
 
 @router.post("/{patient_id}/erase", response_model=ErasureResponse)
@@ -319,7 +318,7 @@ async def erase_patient_data(
     if payload.confirmation != expected_conf:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Confirmation string mismatch. Expected: {expected_conf}",
+            detail="Erasure confirmation mismatch.",
         )
 
     from app.observability.audit_ledger import append_audit_log_or_503
@@ -330,7 +329,7 @@ async def erase_patient_data(
         event_type="CRYPTOGRAPHIC_ERASURE_REQUESTED",
         target_id=patient_id_str,
         status="STARTED",
-        metadata={"reason": payload.reason},
+        metadata={"reason_provided": bool(payload.reason.strip())},
     )
 
     # Establish the canonical erasure tombstone / DEK access block first.
@@ -379,7 +378,18 @@ async def erase_patient_data(
         target_id=patient_id_str,
         status=(
             "SUCCESS"
-            if destroy_succeeded and source_cleanup_succeeded
+            if (
+                destroy_succeeded
+                and source_cleanup_succeeded
+                and tombstone is not None
+                and not tombstone.operator_action_required
+                and tombstone.status in {
+                    ErasureStatus.ACCESS_BLOCKED.value,
+                    ErasureStatus.KEY_DISABLED.value,
+                    ErasureStatus.DELETION_SCHEDULED.value,
+                    ErasureStatus.DESTROYED.value,
+                }
+            )
             else "OPERATOR_ACTION_REQUIRED"
         ),
         metadata={

@@ -23,7 +23,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.consent_gate import require_consent, require_self_patient_access
+from app.core.consent_gate import RecordReadRoute, require_consent, require_self_patient_access
 from app.core.database import get_db_session
 from app.core.dependencies import (
     get_current_provider,
@@ -58,7 +58,7 @@ from app.services.audit_outbox import enqueue_audit_event
 
 logger = logging.getLogger("nexa_logger")
 
-router = APIRouter(tags=["records"])
+router = APIRouter(route_class=RecordReadRoute, tags=["records"])
 
 _ACCESS_HISTORY_SUCCESS_STATUSES = {
     "PATIENT_RECORD_READ_SUCCESS": {"SUCCESS"},
