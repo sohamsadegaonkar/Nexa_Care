@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
+import base64
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -61,7 +61,8 @@ from app.services import pipeline_orchestrator
 from app.security.document_processing_policy import DocumentProcessingOperation
 from app.security.erasure_registry import ErasureRegistryUnavailable
 from app.services.crypto_kms import EncryptedField
-from app.services.document_storage import StoredDocument
+from app.services.document_storage import LocalEncryptedDocumentStorage
+from app.core.config import DocumentStorageConfig
 from app.services.clinical_evidence_integrity import (
     ClinicalEvidenceIntegrityError,
     SourceRelationType,
@@ -1718,7 +1719,9 @@ async def test_concurrent_commit_and_supersession_use_one_case_lock_order() -> N
 
 
 @pytest.mark.asyncio
-async def test_scenario_23_production_upload_revalidates_related_source() -> None:
+async def test_scenario_23_production_upload_revalidates_related_source(
+    tmp_path,
+) -> None:
     engine = create_async_engine(_url())
     factory = async_sessionmaker(engine, expire_on_commit=False)
     tenant, patient, related_id, unauthorized_id = (uuid.uuid4() for _ in range(4))
@@ -1729,24 +1732,14 @@ async def test_scenario_23_production_upload_revalidates_related_source() -> Non
         allowed_operations={DocumentProcessingOperation.UPLOAD_DOCUMENT.value},
     )
 
-    class _Storage:
-        def __init__(self) -> None:
-            self.deleted: list[str] = []
-
-        async def put_document(self, data, *, tenant_id, patient_id, mime_type):
-            digest = hashlib.sha256(data).hexdigest()
-            return StoredDocument(
-                storage_ref=f"synthetic://{digest}",
-                content_hash=digest,
-                size=len(data),
-                mime_type=mime_type,
-                object_key=digest,
-            )
-
-        async def delete_document(self, storage_ref, *, tenant_id, patient_id):
-            self.deleted.append(storage_ref)
-
-    storage = _Storage()
+    storage = LocalEncryptedDocumentStorage(
+        DocumentStorageConfig(
+            provider="local",
+            environment="test",
+            local_root=tmp_path,
+            encryption_key=base64.urlsafe_b64encode(b"s" * 32).decode(),
+        )
+    )
 
     async def upload(db, *, related: uuid.UUID, suffix: bytes):
         return await upload_pipeline_document(
@@ -1853,6 +1846,8 @@ async def test_scenario_23_production_upload_revalidates_related_source() -> Non
                 response = await upload(db, related=related_id, suffix=b"authorized")
                 assert response["status"] == "extraction_pending"
                 assert response["duplicate"] is False
+                accepted_objects = list(tmp_path.rglob("*.bin"))
+                assert len(accepted_objects) == 1
 
             async with factory() as db:
                 with pytest.raises(HTTPException) as failure:
@@ -1877,10 +1872,20 @@ async def test_scenario_23_production_upload_revalidates_related_source() -> Non
             )
             assert len(relations) == 1
             assert relations[0].related_document_id == related_id
-            assert len(storage.deleted) == 1
+            assert list(tmp_path.rglob("*.bin")) == accepted_objects
+            assert (
+                await db.scalar(
+                    text(
+                        "SELECT count(*) FROM audit_outbox WHERE tenant_id=:tenant AND event_type='PROVIDER_OBJECT_RECOVERY'"
+                    ),
+                    {"tenant": str(tenant)},
+                )
+                == 1
+            )
             await db.execute(
-                text("DELETE FROM public.audit_outbox WHERE patient_id = :patient"),
-                {"patient": str(patient)},
+                text("""DELETE FROM public.audit_outbox WHERE patient_id = :patient
+                        OR (tenant_id = :tenant AND event_type = 'PROVIDER_OBJECT_RECOVERY')"""),
+                {"patient": str(patient), "tenant": str(tenant)},
             )
             await db.commit()
     finally:

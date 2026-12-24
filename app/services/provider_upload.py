@@ -52,18 +52,17 @@ class ProviderUpload:
             ),
         }
 
+    @property
+    def content_lock(self) -> int:
+        return int(
+            _digest("provider-document", self.tenant, self.patient, self.digest)[:15],
+            16,
+        )
+
     async def lock_content(self, db: AsyncSession) -> None:
         # Also serializes cleanup after a lost COMMIT acknowledgement.
         await db.execute(
-            text("SELECT pg_advisory_xact_lock(:lock)"),
-            {
-                "lock": int(
-                    _digest(
-                        "provider-document", self.tenant, self.patient, self.digest
-                    )[:15],
-                    16,
-                )
-            },
+            text("SELECT pg_advisory_xact_lock(:lock)"), {"lock": self.content_lock}
         )
 
     async def resolve(self, db: AsyncSession) -> tuple[ExtractionJob | None, bool]:

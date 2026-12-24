@@ -24,20 +24,19 @@ from app.services.background_worker_resilience import (
 )
 from app.services.provider_job_lifecycle import (
     ProviderJobStatus,
+    LeaseLost,
     mark_local_wait_expired,
 )
 
 logger = logging.getLogger("nexa_logger")
 
 LEASE = timedelta(minutes=15)
+SYNC_IN_FLIGHT = "SYNC_OCR_IN_FLIGHT"
+SYNC_UNCONFIRMED = "SYNC_OCR_RECONCILIATION_REQUIRED"
 _RETRYABLE = (
     ProviderJobStatus.FAILED_RETRYABLE.value,
     ProviderJobStatus.SUPERSEDED.value,
 )
-
-
-class LeaseLost(RuntimeError):
-    """A late result must neither publish nor fail a newer attempt."""
 
 
 def due_jobs() -> Select[tuple[Job]]:
@@ -157,13 +156,19 @@ async def _recover_submission(db: AsyncSession) -> bool:
         .where(
             Job.status == "extracting",
             Attempt.job_attempt_number == Job.attempt_count,
-            Attempt.status.in_(
-                (
-                    ProviderJobStatus.SUBMITTING.value,
-                    ProviderJobStatus.FAILED_TERMINAL.value,
-                )
+            or_(
+                and_(
+                    Attempt.status == ProviderJobStatus.SUBMITTING.value,
+                    func.coalesce(Job.processing_started_at, Job.created_at)
+                    <= func.statement_timestamp() - LEASE,
+                ),
+                Attempt.status.in_(
+                    (
+                        ProviderJobStatus.FAILED_TERMINAL.value,
+                        ProviderJobStatus.PROVIDER_UNREACHABLE_MANUAL_REVIEW.value,
+                    )
+                ),
             ),
-            Job.processing_started_at <= func.statement_timestamp() - LEASE,
         )
         .order_by(Job.processing_started_at, Attempt.id)
         .limit(1)
@@ -180,9 +185,9 @@ async def _recover_submission(db: AsyncSession) -> bool:
     else:
         # A crash between terminal provider audit and parent failure must not
         # create a fresh provider request or leave the parent extracting forever.
-        job.status = "extraction_failed_terminal"
+        job.status = "quarantined"
         job.retryable = False
-        job.error_code = "ASYNC_PROVIDER_FAILED_TERMINAL"
+        job.error_code = "ASYNC_" + row.status
         job.completed_at = await db.scalar(select(func.clock_timestamp()))
         await enqueue_audit_event(
             db,
@@ -222,7 +227,23 @@ async def run_provider_ingestion(
     factory: async_sessionmaker[AsyncSession],
     shutdown: asyncio.Event,
 ) -> None:
+    from app.services.provider_archive_recovery import reconcile_archives
+    from app.services.document_storage import get_document_storage
+
+    next_sweep = 0.0
     while not shutdown.is_set():
+        now = asyncio.get_running_loop().time()
+        if now >= next_sweep:
+            next_sweep = now + 60
+            try:
+                async with factory.begin() as db:
+                    counts = await reconcile_archives(
+                        db, get_document_storage(), dry_run=False
+                    )
+                if counts.get("held"):
+                    logger.warning("provider_archive_cleanup_held")
+            except Exception:
+                logger.warning("provider_archive_cleanup_deferred")
         try:
             async with factory() as db:
                 worked = await recover_one(db)

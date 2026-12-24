@@ -186,7 +186,7 @@ async def flow(tmp_path, monkeypatch):
                         text("""
                 SELECT (SELECT count(*) FROM document_storage WHERE tenant_id::text=:tenant),
                        (SELECT count(*) FROM extraction_jobs WHERE tenant_id::text=:tenant),
-                       (SELECT count(*) FROM mutation_idempotency WHERE tenant_id=:tenant),
+                       (SELECT count(*) FROM mutation_idempotency WHERE tenant_id=:tenant AND operation='provider.upload.v1'),
                        (SELECT count(*) FROM audit_outbox WHERE tenant_id=:tenant AND event_type='DOCUMENT_UPLOADED')
             """),
                         {"tenant": str(tenant)},
@@ -383,7 +383,8 @@ async def test_active_provider_is_never_resubmitted_as_new_work(flow, state):
         await db.refresh(row)
         assert row.status == ("LOCAL_WAIT_EXPIRED" if state == "SUBMITTING" else state)
         if state == "FAILED_TERMINAL":
-            assert job.status == "extraction_failed_terminal"
+            assert job.status == "quarantined"
+            assert job.error_code == "ASYNC_FAILED_TERMINAL" and not job.retryable
             assert not await worker.recover_one(db)
         assert job.attempt_count == 1
         assert (
@@ -423,10 +424,12 @@ async def test_ambiguous_provider_binding_preserves_recovery(
             content_hash=hashlib.sha256(PDF).hexdigest(),
             bucket="synthetic",
             key="synthetic/source.pdf",
-            version_id=None,
+            version_id="synthetic-version",
+            etag=None,
         )
 
-    async def stage(prepared, *, before_write):
+    async def stage(prepared, *, before_write, write_id):
+        assert len(write_id) == 32
         await before_write()
         return prepared
 
@@ -633,7 +636,9 @@ async def test_submit_checks_current_binding_after_slow_authorization(flow, chan
             assert job.status == "extracting" and job.attempt_count == 1
 
 
-@pytest.mark.parametrize("change", ["none", "claim", "digest", "rebound_denial"])
+@pytest.mark.parametrize(
+    "change", ["none", "claim", "digest", "rebound_denial", "missing_stage"]
+)
 async def test_timeout_replay_fences_the_final_authorization(flow, monkeypatch, change):
     from app.services import textract_async_runtime as runtime
     from app.services.provider_job_lifecycle import ProviderReconciliationClaim
@@ -730,7 +735,15 @@ async def test_timeout_replay_fences_the_final_authorization(flow, monkeypatch, 
     replay = runtime.make_textract_reconciliation_callback(
         session_factory=flow.factory, provider=provider, stager=stager
     )
-    if change in {"claim", "rebound_denial"}:
+    if change == "missing_stage":
+        del s3.objects[prepared.location]
+        with pytest.raises(
+            runtime.TextractSourceStagingError, match="STAGING_CONFLICT"
+        ):
+            await replay(claim)
+        provider.start.assert_awaited_once()
+        assert not s3.objects and s3.delete_calls == 0
+    elif change in {"claim", "rebound_denial"}:
         with pytest.raises(worker.LeaseLost):
             await replay(claim)
         async with flow.factory() as db:
@@ -743,8 +756,25 @@ async def test_timeout_replay_fences_the_final_authorization(flow, monkeypatch, 
         outcome = await replay(claim)
         assert outcome.outcome.value == "FAILED_TERMINAL"
         provider.start.assert_awaited_once()
-        assert not s3.objects
-        async with flow.factory() as db:
+        # The timed-out provider may still be reading this generation.
+        assert s3.delete_calls == 0 and prepared.location in s3.objects
+        async with flow.factory.begin() as db:
+            from app.services.provider_object_receipts import ObjectReceipt, STAGE
+
+            receipt = await ObjectReceipt(
+                STAGE, flow.tenant, claim.provider_attempt_id
+            ).read(db)
+            assert receipt.response_payload["hold"] is True
+            failed = await transition_provider_attempt(
+                db,
+                provider_attempt_id=claim.provider_attempt_id,
+                expected_version=claim.claimed_version,
+                target_status="FAILED_TERMINAL",
+            )
+            failed.updated_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        async with flow.factory.begin() as db:
+            assert await stager.cleanup_terminal_attempts(db) == 0
+            assert s3.delete_calls == 0 and prepared.location in s3.objects
             parent = await db.get(ExtractionJob, job_id)
             assert parent.status == "quarantined"
             assert parent.error_code == "SOURCE_INTEGRITY_MISMATCH"
