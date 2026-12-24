@@ -112,8 +112,11 @@ class _FakeS3:
     def __init__(self):
         self.objects: dict[tuple[str, str], dict] = {}
 
-    def head_object(self, *, Bucket: str, Key: str, ChecksumMode: str):
-        assert ChecksumMode == "ENABLED"
+    def head_object(self, *, Bucket: str, Key: str, ChecksumMode=None, VersionId=None):
+        if VersionId is None:
+            assert ChecksumMode == "ENABLED"
+        else:
+            assert VersionId == "synthetic-version"
         try:
             return self.objects[(Bucket, Key)]
         except KeyError as exc:
@@ -125,15 +128,17 @@ class _FakeS3:
             raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         self.objects[identity] = {
             "Body": kwargs["Body"],
+            "VersionId": "synthetic-version",
             "Metadata": kwargs["Metadata"],
             "ChecksumSHA256": kwargs["ChecksumSHA256"],
             "ServerSideEncryption": kwargs["ServerSideEncryption"],
             "SSEKMSKeyId": kwargs["SSEKMSKeyId"],
         }
 
-        return {}
+        return {"VersionId": "synthetic-version"}
 
-    def delete_object(self, *, Bucket: str, Key: str):
+    def delete_object(self, *, Bucket: str, Key: str, VersionId: str):
+        assert VersionId == "synthetic-version"
         self.objects.pop((Bucket, Key), None)
 
 
@@ -198,6 +203,12 @@ async def test_scenario_6_timeout_recovery_preserves_attempt_and_blocks_partial_
 ):
     # This Scenario 6 fixture intentionally predates provider-trust rows; it
     # qualifies provider pagination/lifecycle only, not delegated authority.
+    async def qualify_adapter(db, *, authorize_attempt, result, **kwargs):
+        # Isolated adapter qualification. Clinical routing is covered separately.
+        assert result.response_complete
+        await authorize_attempt()
+        await db.commit()
+
     trust_guard = AsyncMock(return_value=None)
     monkeypatch.setattr(
         "app.services.textract_async_runtime.recheck_delegated_document_processing_trust",
@@ -292,6 +303,7 @@ async def test_scenario_6_timeout_recovery_preserves_attempt_and_blocks_partial_
                 provider=provider,
                 before_provider_submission=AsyncMock(),
             )
+            assert archive.decrypted_reads == 1
             assert started.provider_job_id == textract_client.job_id
             assert started.expected_page_count == 3
             assert textract_client.start_requests
@@ -315,7 +327,11 @@ async def test_scenario_6_timeout_recovery_preserves_attempt_and_blocks_partial_
         async with factory() as db:
             with pytest.raises(ProviderTimeoutError):
                 await retrieve_and_complete_provider_attempt(
-                    db, provider_attempt_id=attempt.id, provider=provider, stager=stager
+                    db,
+                    handoff=qualify_adapter,
+                    provider_attempt_id=attempt.id,
+                    provider=provider,
+                    stager=stager,
                 )
             row = (
                 await db.execute(
@@ -352,9 +368,18 @@ async def test_scenario_6_timeout_recovery_preserves_attempt_and_blocks_partial_
             await db.commit()
 
         textract_client.timeout_mode = False
+        # Restart with a fresh adapter. The intentionally short deadline above
+        # belongs only to the simulated mid-pagination timeout.
+        provider = AsyncTextractProvider(
+            region="ap-south-1", timeout_seconds=2.0, client=textract_client
+        )
         async with factory() as db:
             result = await retrieve_and_complete_provider_attempt(
-                db, provider_attempt_id=attempt.id, provider=provider, stager=stager
+                db,
+                handoff=qualify_adapter,
+                provider_attempt_id=attempt.id,
+                provider=provider,
+                stager=stager,
             )
             assert result.response_complete is True
             row = (
@@ -374,24 +399,23 @@ async def test_scenario_6_timeout_recovery_preserves_attempt_and_blocks_partial_
             assert await _count(db, ExtractionDecisionRecord, job_id) == 0
             assert await _count(db, ExtractionRoutingRecord, job_id) == 0
             assert s3.objects == {}
-            # Initial async submission prepares the source exactly once; the
-            # start phase receives that prepared value and must not decrypt it
-            # a second time.
-            assert archive.decrypted_reads == 1
+            # One preparation at submission, one fresh integrity check on each retrieval.
+            assert archive.decrypted_reads == 3
 
-        # A second immutable attempt proves the handoff race: current trust is
-        # lost after the staging cleanup but before COMPLETE/result return.
-        trust_guard.side_effect = [
-            None,
-            None,
-            None,
-            None,
-            DelegatedClinicalTrustError("PROFESSIONAL_SUSPENDED"),
-        ]
+        # A second immutable attempt proves the handoff race. Revoke only
+        # after staged bytes have been removed, never on a brittle call count.
+        async def deny_after_cleanup(**kwargs):
+            if textract_client.calls > 3 and not s3.objects:
+                raise DelegatedClinicalTrustError("PROFESSIONAL_SUSPENDED")
+
+        trust_guard.side_effect = deny_after_cleanup
         # Provider job IDs are globally unique across immutable attempts.
         textract_client.job_id = f"synthetic-job-{uuid.uuid4().hex}"
         textract_client.calls = 3
         async with factory() as db:
+            parent = await db.get(ExtractionJob, job_id)
+            parent.attempt_count = 2
+            await db.flush()
             denied_attempt, denied_prepared = await prepare_and_create_provider_attempt(
                 db,
                 stager=stager,
@@ -425,6 +449,7 @@ async def test_scenario_6_timeout_recovery_preserves_attempt_and_blocks_partial_
             with pytest.raises(DelegatedClinicalTrustError) as denial:
                 await retrieve_and_complete_provider_attempt(
                     db,
+                    handoff=qualify_adapter,
                     provider_attempt_id=denied_attempt.id,
                     provider=provider,
                     stager=stager,
@@ -451,6 +476,6 @@ async def test_scenario_6_timeout_recovery_preserves_attempt_and_blocks_partial_
             assert await _count(db, ExtractionCandidateRecord, job_id) == 0
             assert await _count(db, ExtractionDecisionRecord, job_id) == 0
             assert await _count(db, ExtractionRoutingRecord, job_id) == 0
-            assert archive.decrypted_reads == 2
+            assert archive.decrypted_reads == 5
     finally:
         await engine.dispose()

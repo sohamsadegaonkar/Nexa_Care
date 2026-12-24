@@ -1024,6 +1024,58 @@ The legacy medication table records history without current-use evidence. Preser
 
 Validate cross-patient isolation, boundary counts above 10 and 20, empty history, older client payloads and category-restricted emergency reads on synthetic data. This correction changes no consent grants or prescribing authority.
 
+## SEC-054 — Provider object recovery and OCR dispatch integrity
+
+**Status and ownership.** Local implementation under review as of 2026-12-25.
+Nexa Care engineering leadership owns this control. N2 implemented the provider
+changes. Independent review, security-owner review and live validation remain
+pending. This finding remains open.
+
+A lost write, commit or delete acknowledgement can strand encrypted sources or
+cause deletion of accepted evidence. Repeating an uncertain OCR submission can
+process the same source twice. A recovery record associated with a patient can
+expose operational activity as clinical access.
+
+- Reserve a server-generated write identity and ciphertext digest before archive
+  upload. Persist the exact generation before cleanup. Require an exact match
+  to the locked receipt’s canonical identifiers and pending state. Exclude
+  concurrent acceptance, check document and job references, retention, holds and
+  erasure, and verify storage identity and content. Keep uncertain objects. Never
+  delete by key alone or infer ownership from a prefix. Immediate rollback cleanup
+  requires a confirmed write and the same checks. Background recovery waits one
+  hour for archive receipts and 15 minutes for eligible terminal staging attempts.
+  Support dry runs and rotate blocked entries in bounded cleanup batches.
+- Record `PROVIDER_OBJECT_RECOVERY` only in the operational pipeline audit chain.
+  Use the persisted, server-authenticated hospital as tenant and hospital, a
+  system actor, an opaque non-patient target and a fixed operation/action pair.
+  Exclude patient identifiers, clinical data, filenames, storage locations,
+  secrets and OCR content. Never project recovery into patient access history.
+  Verify the transactional outbox entry before deletion. Missing, conflicting or
+  dead-lettered evidence blocks cleanup. A retry must converge on one audit event
+  per receipt and action, including after loss of a ledger acknowledgement.
+- Persist dispatch identity before remote OCR. Quarantine ambiguous synchronous
+  outcomes for reconciliation. Never restart them on lease expiry. For optional
+  asynchronous processing, reuse the bound token and source within the permitted
+  window. Fence polling, complete result retrieval and durable handoff to the
+  owning parent. Recheck source integrity, current authority, consent, erasure
+  and lease ownership at protected operations. Keep asynchronous multipage OCR
+  off by default and clinical auto-commit disabled.
+
+**Enforcement and evidence.** See `app/services/provider_object_receipts.py`,
+`provider_archive_recovery.py`, `textract_source_staging.py`, `provider_ingestion_worker.py`,
+`pipeline_orchestrator.py` and `textract_async_runtime.py`. Adversarial tests in
+`tests/integration/test_provider_recovery.py` and `test_provider_ingestion_reliability.py`
+cover crashes, version changes, revoked access, competing workers, failed audits,
+cleanup and replay. `tests/test_audit_event_coverage.py` registers the event.
+PostgreSQL projection tests and `tests/test_access_history.py` protect the
+clinical history boundary. Synthetic evidence does not qualify live storage,
+OCR, erasure or retention controls.
+
+This change adds no clinical permission, disclosure, retention policy or schema
+migration. Related controls include SEC-002, SEC-006, SEC-008, SEC-009, SEC-011,
+SEC-013, SEC-021, SEC-023, SEC-025–027, SEC-037–039, SEC-041 and
+[REG-C01, REG-C02, REG-C03 and REG-C05](INDIA_REGULATORY_BASELINE.md).
+
 ## Clinician record-viewer truth-in-evidence follow-up (14 November 2026)
 
 **Status:** Branch-level corrective implementation awaiting frontend CI, security/clinical review, and user-authorized merge. This implementation note is **not** a policy expansion or a claim of qualified physical/device or live clinical performance.

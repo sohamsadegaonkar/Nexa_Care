@@ -22,6 +22,8 @@ from app.ai.extractor import (
     DocumentExtractionError,
     ExtractionProviderResult,
     ProviderResponseError,
+    ProviderConnectionError,
+    ProviderThrottledError,
     RemoteExtractionProvider,
     get_medical_document_extractor,
 )
@@ -58,6 +60,8 @@ from app.models.field_evidence import EvidenceIssue, SnapshotState
 from app.models.shards import NexaVault
 from app.services.provider_ingestion_worker import (
     LEASE,
+    SYNC_IN_FLIGHT,
+    SYNC_UNCONFIRMED,
     LeaseLost,
     authorized_source_query,
     check_failure_ownership,
@@ -144,6 +148,7 @@ def _validated_provider_result(
     *,
     extractor: object,
     configured_provider: str,
+    asynchronous: bool = False,
 ) -> ExtractionProviderResult:
     """Validate adapter execution provenance before clinical interpretation.
 
@@ -152,7 +157,11 @@ def _validated_provider_result(
     factory selected and actually invoked, never from a token or payload field.
     """
 
-    expected_type = _APPROVED_PROVIDER_TYPES.get(configured_provider)
+    expected_type = (
+        AsyncTextractProvider
+        if asynchronous and configured_provider == "aws_textract"
+        else _APPROVED_PROVIDER_TYPES.get(configured_provider)
+    )
     if (
         expected_type is None
         or not isinstance(extractor, expected_type)
@@ -659,6 +668,33 @@ async def process_extraction_job(job_id: str, db: AsyncSession) -> dict[str, Any
         return {"job_id": str(job_uuid), "status": "lease_lost"}
 
 
+async def _hold_unconfirmed(
+    db: AsyncSession, job: ExtractionJob, now: datetime
+) -> None:
+    job.status = "quarantined"
+    job.retryable = False
+    job.completed_at = now
+    job.error_code = SYNC_UNCONFIRMED
+    await enqueue_audit_event(
+        db,
+        audit_context=AuditContext.for_tenant(
+            tenant_id=str(job.tenant_id), domain=AuditDomain.PIPELINE
+        ),
+        idempotency_key=f"extraction:{job.id}:{job.attempt_count}:unconfirmed",
+        actor_id="SYSTEM_PIPELINE",
+        event_type="EXTRACTION_JOB_FAILED",
+        target_id=str(job.id),
+        patient_id=str(job.patient_id),
+        status="FAILED",
+        metadata={
+            "error_code": job.error_code,
+            "attempt_count": job.attempt_count,
+            "retryable": False,
+        },
+    )
+    await db.commit()
+
+
 async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, Any]:
     job = (
         await db.execute(
@@ -685,6 +721,15 @@ async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, A
         if _is_postgresql_session(db)
         else datetime.now(timezone.utc)
     )
+    if _is_postgresql_session(db) and job.error_code == SYNC_IN_FLIGHT:
+        # The previous owner may have sent bytes before losing its lease or
+        # commit acknowledgement. There is no safe remote lookup for this API.
+        await _hold_unconfirmed(db, job, now)
+        return {
+            "job_id": str(job_uuid),
+            "status": job.status,
+            "error_code": job.error_code,
+        }
     if int(job.attempt_count or 0) >= config.job_max_attempts:
         # Includes a process dying during its last permitted execution.
         job.status = "quarantined"
@@ -877,407 +922,81 @@ async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, A
         if isinstance(
             extractor, (AwsTextractExtractionProvider, RemoteExtractionProvider)
         ):
-            retry_guard["before_retry"] = authorize_attempt
+
+            async def safe_retry(data: bytes = document_bytes) -> None:
+                await qualify_patient_source_for_extraction(
+                    data,
+                    mime_type=document.content_type,
+                    expected_hash=document.content_hash or "",
+                )
+                await authorize_attempt()
+
+            retry_guard["before_retry"] = safe_retry
+        external = source_query is not None and config.provider != "demo"
+        if external:
+            # The locked, durable (job, request, provider, attempt) identity is
+            # the fence even if this process dies before observing the reply.
+            await authorize_attempt(lock=True)
+            job.error_code = SYNC_IN_FLIGHT
+            await db.commit()
         # Source retrieval and extractor selection may await.  The protected
         # provider submission therefore needs a separate current checkpoint.
         await authorize_attempt()
-        provider_result = await extractor.extract_bytes(
-            document_bytes,
-            mime_type=document.content_type,
-            request_id=job.request_id or str(job.id),
-            **retry_guard,
-        )
+        try:
+            provider_result = await extractor.extract_bytes(
+                document_bytes,
+                mime_type=document.content_type,
+                request_id=str(job.id) if external else (job.request_id or str(job.id)),
+                **retry_guard,
+            )
+        except (DelegatedClinicalTrustError, PatientSourceSafetyError, LeaseLost):
+            raise
+        except Exception as exc:
+            if (
+                not external
+                or isinstance(exc, (ProviderConnectionError, ProviderThrottledError))
+                or (
+                    isinstance(exc, DocumentExtractionError)
+                    and (
+                        exc.upstream_status == 429
+                        or (
+                            not exc.retryable
+                            and config.provider != "azure_document_intelligence"
+                        )
+                    )
+                )
+            ):
+                raise
+            job = await reload_for_failure()
+            if isinstance(exc, DocumentExtractionError):
+                await persist_provider_attempt_events(
+                    db, job=job, traces=exc.provider_attempt_traces
+                )
+            await _hold_unconfirmed(
+                db, job, await db.scalar(select(func.clock_timestamp()))
+            )
+            return {
+                "job_id": str(job.id),
+                "status": job.status,
+                "error_code": job.error_code,
+                "retryable": False,
+            }
         await authorize_attempt(lock=True)
         provider_result = _validated_provider_result(
             provider_result,
             extractor=extractor,
             configured_provider=config.provider,
         )
-        extracted = provider_result.document
-        await persist_provider_attempt_events(
+        del document_bytes
+        return await _route_provider_result(
             db,
             job=job,
-            traces=provider_result.provider_attempt_traces,
-        )
-        job.extractor_provider = provider_result.provider_adapter
-        job.extractor_version = provider_result.provider_model_version
-        # Preserve trusted lifecycle provenance before protected interpretation.
-        await db.commit()
-        if _is_postgresql_session(db):
-            await check_lease(db, job_uuid, attempt_number, lock=True)
-        del document_bytes
-        identity_decision = await _assess_extracted_identity(
-            extracted, job.patient_id, db
-        )
-        identity_state = identity_decision.state if identity_decision else None
-        identity_quarantine = (
-            identity_state is not None
-            and identity_state is not IdentityDecisionState.IDENTITY_CONFIRMED
-        )
-        identity_error_code = (
-            _IDENTITY_ERROR_CODES.get(identity_state) if identity_state else None
-        )
-        identity_reason_code = (
-            _IDENTITY_REASON_CODES.get(identity_state) if identity_state else None
-        )
-
-        consent_active = False
-        try:
-            if all(
-                (
-                    job.consent_request_id,
-                    job.authorization_provider_id,
-                    job.tenant_id,
-                )
-            ):
-                consent_active = (
-                    await validate_live_document_processing_request(
-                        request_id=str(job.consent_request_id),
-                        patient_id=str(job.patient_id),
-                        provider_id=str(job.authorization_provider_id),
-                        hospital_id=str(job.tenant_id),
-                    )
-                    is not None
-                )
-        except ApprovedAccessStoreUnavailable:
-            consent_active = False
-
-        erasure_clear = False
-        try:
-            await check_erasure_registry(str(job.patient_id), db)
-            erasure_clear = True
-        except Exception:
-            erasure_clear = False
-
-        await recheck_delegated_document_processing_trust(job=job, db=db)
-
-        # Keep the parent in its leased state until the routing transaction
-        # is ready to publish. Intermediate work is never a completed result.
-        candidates = _candidate_fields(extracted)
-        eligibility_counts = _eligibility_counts(candidates)
-        extracted_at = datetime.now(timezone.utc)
-        source_predecessors = await _resolve_source_predecessors(
-            db, job=job, candidates=candidates
-        )
-        evidence_records = []
-        earlier_decision_ids: list[str | None] = []
-        prior_candidates: list[ExtractionCandidateRecord | None] = []
-        for item, predecessor in zip(candidates, source_predecessors, strict=True):
-            (
-                supersedes_id,
-                addendum_id,
-                earlier_decision_id,
-                lifecycle_issues,
-                prior_candidate,
-            ) = predecessor
-            earlier_decision_ids.append(earlier_decision_id)
-            prior_candidates.append(prior_candidate)
-            evidence_records.append(
-                adapt_current_extracted_field(
-                    document=extracted,
-                    field_name=item["field_name"],
-                    raw_value=item["raw_value"],
-                    provider_evidence=item.get("provider_evidence"),
-                    binding=CurrentExtractionBinding(
-                        patient_id=str(job.patient_id),
-                        tenant_id=str(job.tenant_id),
-                        organization_id=str(job.tenant_id),
-                        source_document_id=str(job.document_id),
-                        source_document_hash=document.content_hash,
-                        ingestion_id=str(document.id),
-                        job_id=str(job.id),
-                        workflow_id=job.consent_request_id,
-                        request_id=job.request_id,
-                        attempt_number=job.attempt_count,
-                        attempt_id=f"{job.id}:{job.attempt_count}",
-                        created_at=job.created_at,
-                        extracted_at=extracted_at,
-                        source_received_at=document.uploaded_at,
-                        provider_name=config.provider,
-                        model_name=None,
-                        model_version=job.extractor_version,
-                        consent_reference=job.consent_request_id,
-                        consent_state=(
-                            SnapshotState.ACTIVE
-                            if consent_active
-                            else SnapshotState.INACTIVE
-                        ),
-                        erasure_state=(
-                            SnapshotState.NOT_REQUESTED
-                            if erasure_clear
-                            else SnapshotState.IN_PROGRESS
-                        ),
-                        document_identity_state=identity_state,
-                        supersedes_evidence_id=supersedes_id,
-                        addendum_to_evidence_id=addendum_id,
-                        lifecycle_issues=lifecycle_issues,
-                    ),
-                )
-            )
-
-        conflict_groups = _mark_conflicting_evidence(candidates, evidence_records)
-        kms = get_encryption_provider()
-        cross_source_conflicts: dict[str, tuple[int, ExtractionCandidateRecord]] = {}
-        for index, prior_candidate in enumerate(prior_candidates):
-            if prior_candidate is None:
-                continue
-            prior_raw = await kms.decrypt_field(
-                str(job.patient_id),
-                f"extraction_candidate_value:{prior_candidate.evidence_id}",
-                EncryptedField.deserialize(
-                    prior_candidate.encrypted_raw_value,
-                    f"extraction_candidate_value:{prior_candidate.evidence_id}",
-                ),
-                db,
-            )
-            if prior_raw == evidence_records[index].clinical_value.raw_value:
-                continue
-            key = candidates[index].get("clinical_fact_key")
-            if key:
-                cross_source_conflicts[key] = (index, prior_candidate)
-                evidence = evidence_records[index]
-                issues = set(evidence.clinical_value.issues)
-                issues.add(EvidenceIssue.CLINICAL_VALUE_AMBIGUOUS)
-                evidence_records[index] = evidence.model_copy(
-                    update={
-                        "clinical_value": evidence.clinical_value.model_copy(
-                            update={"issues": frozenset(issues)}
-                        )
-                    }
-                )
-
-        if not evidence_records:
-            await authorize_attempt()
-            job.status = (
-                "quarantined"
-                if identity_quarantine
-                else (
-                    "source_only" if consent_active and erasure_clear else "quarantined"
-                )
-            )
-            if job.status == "quarantined":
-                job.error_code = (
-                    identity_error_code or "LIVE_PROCESSING_AUTHORIZATION_BLOCKED"
-                )
-            job.completed_at = datetime.now(timezone.utc)
-            await enqueue_audit_event(
-                db,
-                audit_context=audit_context,
-                idempotency_key=f"extraction:{job.id}:{job.attempt_count}:empty-source",
-                actor_id=job.uploader_id or "SYSTEM_PIPELINE",
-                event_type="EXTRACTION_JOB_ROUTED",
-                target_id=str(job.id),
-                patient_id=str(job.patient_id),
-                metadata={
-                    "job_id": str(job.id),
-                    "document_id": str(job.document_id),
-                    "lane": (
-                        "SOURCE_ONLY" if job.status == "source_only" else "QUARANTINE"
-                    ),
-                    "reason_code": identity_reason_code,
-                    "identity_state": identity_state.value if identity_state else None,
-                    "candidate_count": 0,
-                    "eligible_candidate_count": eligibility_counts[
-                        "eligible_candidate_count"
-                    ],
-                    "ineligible_candidate_count": eligibility_counts[
-                        "ineligible_candidate_count"
-                    ],
-                    "ineligible_count_by_reason": eligibility_counts[
-                        "ineligible_count_by_reason"
-                    ],
-                },
-            )
-            await db.commit()
-            return {
-                "job_id": str(job.id),
-                "status": job.status,
-                "source_only_count": 0,
-                **eligibility_counts,
-            }
-
-        results = []
-        routed_at = datetime.now(timezone.utc)
-        for item, evidence, earlier_decision_id in zip(
-            candidates, evidence_records, earlier_decision_ids, strict=True
-        ):
-            policy = ExtractionDecisionPolicy(
-                patient_id=str(job.patient_id),
-                tenant_id=str(job.tenant_id),
-                organization_id=str(job.tenant_id),
-                source_document_id=str(job.document_id),
-                evidence_id=evidence.evidence_id,
-                job_id=str(job.id),
-                workflow_id=str(job.consent_request_id),
-                request_id=str(job.request_id),
-                attempt_id=f"{job.id}:{job.attempt_count}",
-                force_quarantine=item.get("eligibility_classification_failed", False),
-            )
-            results.append(
-                await evaluate_and_persist_lane(
-                    db,
-                    evidence=evidence,
-                    policy=policy,
-                    job=job,
-                    audit_context=audit_context,
-                    actor_id=job.uploader_id or "SYSTEM_PIPELINE",
-                    evaluated_at=routed_at,
-                    quarantine_review_deadline=(
-                        routed_at
-                        if identity_quarantine
-                        or not consent_active
-                        or not erasure_clear
-                        else None
-                    ),
-                    earlier_decision_id=earlier_decision_id,
-                )
-            )
-
-        persisted_candidates: dict[int, ExtractionCandidateRecord] = {}
-        for index, (item, evidence, result) in enumerate(
-            zip(candidates, evidence_records, results, strict=True)
-        ):
-            if item.get("provider_evidence") is None:
-                continue
-            evidence_uuid = uuid.UUID(evidence.evidence_id)
-            value_context = f"extraction_candidate_value:{evidence.evidence_id}"
-            source_context = f"extraction_candidate_source:{evidence.evidence_id}"
-            encrypted_value = await kms.encrypt_field(
-                str(job.patient_id),
-                value_context,
-                evidence.clinical_value.raw_value,
-                db,
-            )
-            encrypted_source = None
-            if evidence.visual.source_text:
-                encrypted_source = await kms.encrypt_field(
-                    str(job.patient_id),
-                    source_context,
-                    evidence.visual.source_text,
-                    db,
-                )
-            bbox = evidence.visual.bounding_box
-            candidate_row = ExtractionCandidateRecord(
-                id=uuid.uuid4(),
-                evidence_id=evidence_uuid,
-                job_id=job.id,
-                source_document_id=job.document_id,
-                patient_id=job.patient_id,
-                tenant_id=job.tenant_id,
-                authorization_provider_id=str(job.authorization_provider_id),
-                field_name=evidence.clinical_value.field_name,
-                clinical_fact_key=item.get("clinical_fact_key"),
-                encrypted_raw_value=encrypted_value.serialize(),
-                encrypted_source_text=(
-                    encrypted_source.serialize() if encrypted_source else None
-                ),
-                source_page=evidence.visual.page_number,
-                source_bbox=(
-                    [bbox.left, bbox.top, bbox.right, bbox.bottom] if bbox else None
-                ),
-                field_confidence=evidence.model.field_confidence,
-                document_confidence=evidence.model.document_confidence,
-                provider_name=evidence.model.provider_name or "unknown",
-                provider_version=evidence.model.model_version or "unknown",
-                extracted_at=evidence.model.extracted_at,
-                evidence_complete=evidence.visual_evidence_complete,
-                lane=result.routing.lane,
-                reason_codes=list(result.decision.reason_codes),
-                routing_eligible=item.get("routing_eligible", True),
-                eligibility_reason_code=item.get("eligibility_reason_code"),
-                eligibility_policy_version=item.get(
-                    "eligibility_policy_version",
-                    CANDIDATE_ELIGIBILITY_POLICY_VERSION,
-                ),
-                created_at=routed_at,
-            )
-            idempotent_candidate = await _persist_candidate_idempotently(
-                db,
-                candidate_row,
-            )
-            if idempotent_candidate:
-                candidate_row = (
-                    await db.execute(
-                        select(ExtractionCandidateRecord).where(
-                            ExtractionCandidateRecord.evidence_id == evidence_uuid
-                        )
-                    )
-                ).scalar_one()
-            persisted_candidates[index] = candidate_row
-
-        for fact_key, indexes in conflict_groups.items():
-            member_rows = [persisted_candidates[index] for index in indexes]
-            await persist_conflict_set(
-                db,
-                tenant_id=job.tenant_id,
-                patient_id=job.patient_id,
-                job_id=job.id,
-                source_document_id=job.document_id,
-                field_name=member_rows[0].field_name,
-                fact_key=fact_key,
-                candidates=member_rows,
-                created_at=routed_at,
-            )
-        for fact_key, (index, prior_candidate) in cross_source_conflicts.items():
-            current_candidate = persisted_candidates[index]
-            await persist_conflict_set(
-                db,
-                tenant_id=job.tenant_id,
-                patient_id=job.patient_id,
-                job_id=job.id,
-                source_document_id=job.document_id,
-                field_name=current_candidate.field_name,
-                fact_key=fact_key,
-                candidates=[prior_candidate, current_candidate],
-                created_at=routed_at,
-                related_document_id=prior_candidate.source_document_id,
-            )
-
-        quarantine_count = sum(
-            result.routing.lane == "QUARANTINE" for result in results
-        )
-        source_only_count = sum(
-            result.routing.lane == "SOURCE_ONLY" for result in results
-        )
-        await authorize_attempt()
-        job.status = "quarantined" if quarantine_count else "source_only"
-        job.error_code = (
-            identity_error_code
-            if identity_quarantine
-            else "EXTRACTION_EVIDENCE_QUARANTINED"
-            if quarantine_count
-            else None
-        )
-        job.completed_at = routed_at
-        await enqueue_audit_event(
-            db,
+            document=document,
+            provider_result=provider_result,
             audit_context=audit_context,
-            idempotency_key=f"extraction:{job.id}:{job.attempt_count}:routed",
-            actor_id=job.uploader_id or "SYSTEM_PIPELINE",
-            event_type="EXTRACTION_JOB_ROUTED",
-            target_id=str(job.id),
-            patient_id=str(job.patient_id),
-            metadata={
-                "job_id": str(job.id),
-                "document_id": str(job.document_id),
-                "status": job.status,
-                "lane": "QUARANTINE" if quarantine_count else "SOURCE_ONLY",
-                "candidate_count": len(candidates),
-                "source_only_count": source_only_count,
-                "quarantine_count": quarantine_count,
-                "identity_state": identity_state.value if identity_state else None,
-                "reason_code": identity_reason_code,
-                **eligibility_counts,
-            },
+            authorize_attempt=authorize_attempt,
+            asynchronous=False,
         )
-        await db.commit()
-        return {
-            "job_id": str(job.id),
-            "status": job.status,
-            "source_only_count": source_only_count,
-            "quarantine_count": quarantine_count,
-            **eligibility_counts,
-        }
     except LeaseLost:
         raise
     except DelegatedClinicalTrustError as exc:
@@ -1395,4 +1114,422 @@ async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, A
         "status": job.status,
         "error_code": job.error_code,
         "retryable": job.retryable,
+    }
+
+
+async def publish_async_result(
+    db: AsyncSession,
+    *,
+    job: ExtractionJob,
+    document: DocumentStorageRecord,
+    provider: AsyncTextractProvider,
+    result: ExtractionProviderResult,
+    authorize_attempt,
+) -> None:
+    """Called only under the current retrieval claim and parent row lock."""
+    result = _validated_provider_result(
+        result,
+        extractor=provider,
+        configured_provider="aws_textract",
+        asynchronous=True,
+    )
+    await _route_provider_result(
+        db,
+        job=job,
+        document=document,
+        provider_result=result,
+        authorize_attempt=authorize_attempt,
+        audit_context=AuditContext.for_tenant(
+            tenant_id=str(job.tenant_id), domain=AuditDomain.PIPELINE
+        ),
+        asynchronous=True,
+    )
+
+
+async def _route_provider_result(
+    db: AsyncSession,
+    *,
+    job: ExtractionJob,
+    document: DocumentStorageRecord,
+    provider_result: ExtractionProviderResult,
+    audit_context: AuditContext,
+    authorize_attempt,
+    asynchronous: bool,
+) -> dict[str, Any]:
+    """One evidence, identity, consent, adjudication and audit path for both adapters."""
+    extracted = provider_result.document
+    await persist_provider_attempt_events(
+        db,
+        job=job,
+        traces=provider_result.provider_attempt_traces,
+    )
+    job.extractor_provider = provider_result.provider_adapter
+    job.extractor_version = provider_result.provider_model_version
+    if not asynchronous:
+        # Async completion, evidence and parent must share a single commit.
+        await db.commit()
+        if _is_postgresql_session(db):
+            await authorize_attempt(lock=True)
+    identity_decision = await _assess_extracted_identity(extracted, job.patient_id, db)
+    identity_state = identity_decision.state if identity_decision else None
+    identity_quarantine = (
+        identity_state is not None
+        and identity_state is not IdentityDecisionState.IDENTITY_CONFIRMED
+    )
+    identity_error_code = (
+        _IDENTITY_ERROR_CODES.get(identity_state) if identity_state else None
+    )
+    identity_reason_code = (
+        _IDENTITY_REASON_CODES.get(identity_state) if identity_state else None
+    )
+
+    consent_active = False
+    try:
+        if all(
+            (
+                job.consent_request_id,
+                job.authorization_provider_id,
+                job.tenant_id,
+            )
+        ):
+            consent_active = (
+                await validate_live_document_processing_request(
+                    request_id=str(job.consent_request_id),
+                    patient_id=str(job.patient_id),
+                    provider_id=str(job.authorization_provider_id),
+                    hospital_id=str(job.tenant_id),
+                )
+                is not None
+            )
+    except ApprovedAccessStoreUnavailable:
+        consent_active = False
+
+    erasure_clear = False
+    try:
+        await check_erasure_registry(str(job.patient_id), db)
+        erasure_clear = True
+    except Exception:
+        erasure_clear = False
+
+    await recheck_delegated_document_processing_trust(job=job, db=db)
+
+    # Keep the parent in its leased state until the routing transaction
+    # is ready to publish. Intermediate work is never a completed result.
+    candidates = _candidate_fields(extracted)
+    eligibility_counts = _eligibility_counts(candidates)
+    extracted_at = datetime.now(timezone.utc)
+    source_predecessors = await _resolve_source_predecessors(
+        db, job=job, candidates=candidates
+    )
+    evidence_records = []
+    earlier_decision_ids: list[str | None] = []
+    prior_candidates: list[ExtractionCandidateRecord | None] = []
+    for item, predecessor in zip(candidates, source_predecessors, strict=True):
+        (
+            supersedes_id,
+            addendum_id,
+            earlier_decision_id,
+            lifecycle_issues,
+            prior_candidate,
+        ) = predecessor
+        earlier_decision_ids.append(earlier_decision_id)
+        prior_candidates.append(prior_candidate)
+        evidence_records.append(
+            adapt_current_extracted_field(
+                document=extracted,
+                field_name=item["field_name"],
+                raw_value=item["raw_value"],
+                provider_evidence=item.get("provider_evidence"),
+                binding=CurrentExtractionBinding(
+                    patient_id=str(job.patient_id),
+                    tenant_id=str(job.tenant_id),
+                    organization_id=str(job.tenant_id),
+                    source_document_id=str(job.document_id),
+                    source_document_hash=document.content_hash,
+                    ingestion_id=str(document.id),
+                    job_id=str(job.id),
+                    workflow_id=job.consent_request_id,
+                    request_id=job.request_id,
+                    attempt_number=job.attempt_count,
+                    attempt_id=f"{job.id}:{job.attempt_count}",
+                    created_at=job.created_at,
+                    extracted_at=extracted_at,
+                    source_received_at=document.uploaded_at,
+                    provider_name=provider_result.provider_adapter,
+                    model_name=None,
+                    model_version=job.extractor_version,
+                    consent_reference=job.consent_request_id,
+                    consent_state=(
+                        SnapshotState.ACTIVE
+                        if consent_active
+                        else SnapshotState.INACTIVE
+                    ),
+                    erasure_state=(
+                        SnapshotState.NOT_REQUESTED
+                        if erasure_clear
+                        else SnapshotState.IN_PROGRESS
+                    ),
+                    document_identity_state=identity_state,
+                    supersedes_evidence_id=supersedes_id,
+                    addendum_to_evidence_id=addendum_id,
+                    lifecycle_issues=lifecycle_issues,
+                ),
+            )
+        )
+
+    conflict_groups = _mark_conflicting_evidence(candidates, evidence_records)
+    kms = get_encryption_provider()
+    cross_source_conflicts: dict[str, tuple[int, ExtractionCandidateRecord]] = {}
+    for index, prior_candidate in enumerate(prior_candidates):
+        if prior_candidate is None:
+            continue
+        prior_raw = await kms.decrypt_field(
+            str(job.patient_id),
+            f"extraction_candidate_value:{prior_candidate.evidence_id}",
+            EncryptedField.deserialize(
+                prior_candidate.encrypted_raw_value,
+                f"extraction_candidate_value:{prior_candidate.evidence_id}",
+            ),
+            db,
+        )
+        if prior_raw == evidence_records[index].clinical_value.raw_value:
+            continue
+        key = candidates[index].get("clinical_fact_key")
+        if key:
+            cross_source_conflicts[key] = (index, prior_candidate)
+            evidence = evidence_records[index]
+            issues = set(evidence.clinical_value.issues)
+            issues.add(EvidenceIssue.CLINICAL_VALUE_AMBIGUOUS)
+            evidence_records[index] = evidence.model_copy(
+                update={
+                    "clinical_value": evidence.clinical_value.model_copy(
+                        update={"issues": frozenset(issues)}
+                    )
+                }
+            )
+
+    if not evidence_records:
+        await authorize_attempt()
+        job.status = (
+            "quarantined"
+            if identity_quarantine
+            else ("source_only" if consent_active and erasure_clear else "quarantined")
+        )
+        job.error_code = None
+        if job.status == "quarantined":
+            job.error_code = (
+                identity_error_code or "LIVE_PROCESSING_AUTHORIZATION_BLOCKED"
+            )
+        job.completed_at = datetime.now(timezone.utc)
+        await enqueue_audit_event(
+            db,
+            audit_context=audit_context,
+            idempotency_key=f"extraction:{job.id}:{job.attempt_count}:empty-source",
+            actor_id=job.uploader_id or "SYSTEM_PIPELINE",
+            event_type="EXTRACTION_JOB_ROUTED",
+            target_id=str(job.id),
+            patient_id=str(job.patient_id),
+            metadata={
+                "job_id": str(job.id),
+                "document_id": str(job.document_id),
+                "lane": (
+                    "SOURCE_ONLY" if job.status == "source_only" else "QUARANTINE"
+                ),
+                "reason_code": identity_reason_code,
+                "identity_state": identity_state.value if identity_state else None,
+                "candidate_count": 0,
+                "eligible_candidate_count": eligibility_counts[
+                    "eligible_candidate_count"
+                ],
+                "ineligible_candidate_count": eligibility_counts[
+                    "ineligible_candidate_count"
+                ],
+                "ineligible_count_by_reason": eligibility_counts[
+                    "ineligible_count_by_reason"
+                ],
+            },
+        )
+        await db.commit()
+        return {
+            "job_id": str(job.id),
+            "status": job.status,
+            "source_only_count": 0,
+            **eligibility_counts,
+        }
+
+    results = []
+    routed_at = datetime.now(timezone.utc)
+    for item, evidence, earlier_decision_id in zip(
+        candidates, evidence_records, earlier_decision_ids, strict=True
+    ):
+        policy = ExtractionDecisionPolicy(
+            patient_id=str(job.patient_id),
+            tenant_id=str(job.tenant_id),
+            organization_id=str(job.tenant_id),
+            source_document_id=str(job.document_id),
+            evidence_id=evidence.evidence_id,
+            job_id=str(job.id),
+            workflow_id=str(job.consent_request_id),
+            request_id=str(job.request_id),
+            attempt_id=f"{job.id}:{job.attempt_count}",
+            force_quarantine=item.get("eligibility_classification_failed", False),
+        )
+        results.append(
+            await evaluate_and_persist_lane(
+                db,
+                evidence=evidence,
+                policy=policy,
+                job=job,
+                audit_context=audit_context,
+                actor_id=job.uploader_id or "SYSTEM_PIPELINE",
+                evaluated_at=routed_at,
+                quarantine_review_deadline=(
+                    routed_at
+                    if identity_quarantine or not consent_active or not erasure_clear
+                    else None
+                ),
+                earlier_decision_id=earlier_decision_id,
+            )
+        )
+
+    persisted_candidates: dict[int, ExtractionCandidateRecord] = {}
+    for index, (item, evidence, result) in enumerate(
+        zip(candidates, evidence_records, results, strict=True)
+    ):
+        if item.get("provider_evidence") is None:
+            continue
+        evidence_uuid = uuid.UUID(evidence.evidence_id)
+        value_context = f"extraction_candidate_value:{evidence.evidence_id}"
+        source_context = f"extraction_candidate_source:{evidence.evidence_id}"
+        encrypted_value = await kms.encrypt_field(
+            str(job.patient_id),
+            value_context,
+            evidence.clinical_value.raw_value,
+            db,
+        )
+        encrypted_source = None
+        if evidence.visual.source_text:
+            encrypted_source = await kms.encrypt_field(
+                str(job.patient_id),
+                source_context,
+                evidence.visual.source_text,
+                db,
+            )
+        bbox = evidence.visual.bounding_box
+        candidate_row = ExtractionCandidateRecord(
+            id=uuid.uuid4(),
+            evidence_id=evidence_uuid,
+            job_id=job.id,
+            source_document_id=job.document_id,
+            patient_id=job.patient_id,
+            tenant_id=job.tenant_id,
+            authorization_provider_id=str(job.authorization_provider_id),
+            field_name=evidence.clinical_value.field_name,
+            clinical_fact_key=item.get("clinical_fact_key"),
+            encrypted_raw_value=encrypted_value.serialize(),
+            encrypted_source_text=(
+                encrypted_source.serialize() if encrypted_source else None
+            ),
+            source_page=evidence.visual.page_number,
+            source_bbox=(
+                [bbox.left, bbox.top, bbox.right, bbox.bottom] if bbox else None
+            ),
+            field_confidence=evidence.model.field_confidence,
+            document_confidence=evidence.model.document_confidence,
+            provider_name=evidence.model.provider_name or "unknown",
+            provider_version=evidence.model.model_version or "unknown",
+            extracted_at=evidence.model.extracted_at,
+            evidence_complete=evidence.visual_evidence_complete,
+            lane=result.routing.lane,
+            reason_codes=list(result.decision.reason_codes),
+            routing_eligible=item.get("routing_eligible", True),
+            eligibility_reason_code=item.get("eligibility_reason_code"),
+            eligibility_policy_version=item.get(
+                "eligibility_policy_version",
+                CANDIDATE_ELIGIBILITY_POLICY_VERSION,
+            ),
+            created_at=routed_at,
+        )
+        idempotent_candidate = await _persist_candidate_idempotently(
+            db,
+            candidate_row,
+        )
+        if idempotent_candidate:
+            candidate_row = (
+                await db.execute(
+                    select(ExtractionCandidateRecord).where(
+                        ExtractionCandidateRecord.evidence_id == evidence_uuid
+                    )
+                )
+            ).scalar_one()
+        persisted_candidates[index] = candidate_row
+
+    for fact_key, indexes in conflict_groups.items():
+        member_rows = [persisted_candidates[index] for index in indexes]
+        await persist_conflict_set(
+            db,
+            tenant_id=job.tenant_id,
+            patient_id=job.patient_id,
+            job_id=job.id,
+            source_document_id=job.document_id,
+            field_name=member_rows[0].field_name,
+            fact_key=fact_key,
+            candidates=member_rows,
+            created_at=routed_at,
+        )
+    for fact_key, (index, prior_candidate) in cross_source_conflicts.items():
+        current_candidate = persisted_candidates[index]
+        await persist_conflict_set(
+            db,
+            tenant_id=job.tenant_id,
+            patient_id=job.patient_id,
+            job_id=job.id,
+            source_document_id=job.document_id,
+            field_name=current_candidate.field_name,
+            fact_key=fact_key,
+            candidates=[prior_candidate, current_candidate],
+            created_at=routed_at,
+            related_document_id=prior_candidate.source_document_id,
+        )
+
+    quarantine_count = sum(result.routing.lane == "QUARANTINE" for result in results)
+    source_only_count = sum(result.routing.lane == "SOURCE_ONLY" for result in results)
+    await authorize_attempt()
+    job.status = "quarantined" if quarantine_count else "source_only"
+    job.error_code = (
+        identity_error_code
+        if identity_quarantine
+        else "EXTRACTION_EVIDENCE_QUARANTINED"
+        if quarantine_count
+        else None
+    )
+    job.completed_at = routed_at
+    await enqueue_audit_event(
+        db,
+        audit_context=audit_context,
+        idempotency_key=f"extraction:{job.id}:{job.attempt_count}:routed",
+        actor_id=job.uploader_id or "SYSTEM_PIPELINE",
+        event_type="EXTRACTION_JOB_ROUTED",
+        target_id=str(job.id),
+        patient_id=str(job.patient_id),
+        metadata={
+            "job_id": str(job.id),
+            "document_id": str(job.document_id),
+            "status": job.status,
+            "lane": "QUARANTINE" if quarantine_count else "SOURCE_ONLY",
+            "candidate_count": len(candidates),
+            "source_only_count": source_only_count,
+            "quarantine_count": quarantine_count,
+            "identity_state": identity_state.value if identity_state else None,
+            "reason_code": identity_reason_code,
+            **eligibility_counts,
+        },
+    )
+    await db.commit()
+    return {
+        "job_id": str(job.id),
+        "status": job.status,
+        "source_only_count": source_only_count,
+        "quarantine_count": quarantine_count,
+        **eligibility_counts,
     }

@@ -110,7 +110,10 @@ from app.services.provider_ingestion_worker import run_provider_ingestion
 from app.services.provider_job_reconciliation_processor import (
     run_provider_job_reconciliation_processor_forever,
 )
-from app.services.textract_async_runtime import make_textract_reconciliation_callback
+from app.services.textract_async_runtime import (
+    drain_provider_results,
+    make_textract_reconciliation_callback,
+)
 from app.services.textract_source_staging import TextractSourceStager, TextractStagingConfig
 
 # Deprecated test-patch seam; runtime code uses get_async_redis_client.
@@ -312,6 +315,12 @@ async def lifespan(application: FastAPI):
             await run_provider_job_reconciliation_processor_forever(
                 get_session_factory(),
                 reconcile_callback=callback,
+                drain_results=lambda: drain_provider_results(
+                    get_session_factory(),
+                    provider=provider,
+                    stager=stager,
+                    batch_size=extraction_config.reconciliation_batch_size,
+                ),
                 max_attempts=extraction_config.reconciliation_max_attempts,
                 window_seconds=extraction_config.reconciliation_window_seconds,
                 poll_interval_seconds=extraction_config.reconciliation_interval_seconds,

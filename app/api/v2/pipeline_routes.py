@@ -98,6 +98,7 @@ from app.services.patient_external_record_source_safety import (
     qualify_patient_source_for_extraction,
 )
 from app.services.provider_upload import ProviderUpload, UploadConflict
+from app.services.provider_archive_recovery import ArchiveWrite
 from app.services.pipeline_orchestrator import process_extraction_job
 from app.services.record_ingestion import ingest_extracted_fields
 from app.services.document_storage import get_document_storage
@@ -443,8 +444,7 @@ async def upload_pipeline_document(
         key=idempotency_key,
     )
     storage = get_document_storage()
-    stored = None
-    committing = False
+    archive = None
     try:
         existing, replay = await upload.resolve(db)
         await reauthorize_upload()
@@ -461,12 +461,21 @@ async def upload_pipeline_document(
             await db.commit()
             return result
 
+        archive = ArchiveWrite(db, upload, doc_uuid, storage)
+
+        async def reserve_write(key: str, ciphertext_hash: str) -> None:
+            await archive.reserve(key, ciphertext_hash)
+            # The independent receipt transaction can outlive the prior grant.
+            await reauthorize_upload()
+
         stored = await storage.put_document(
             data,
+            reserve=reserve_write,
             tenant_id=str(tenant_id),
             patient_id=str(pid_uuid),
             mime_type=mime_type,
         )
+        await archive.confirm(stored)
         if (
             stored.content_hash != digest
             or stored.size != len(data)
@@ -546,32 +555,18 @@ async def upload_pipeline_document(
                 "mime_type": mime_type,
             },
         )
+        await archive.receipt.mark(db, "accepted")
         await reauthorize_upload()
-        committing = True
         await db.commit()
     except (Exception, asyncio.CancelledError) as exc:
         await db.rollback()
-        if stored is not None:
+        if archive is not None:
             try:
-                # A failed commit acknowledgement is not proof of rollback.
-                # Never delete an accepted archive, even on client cancellation.
-                if committing:
-                    await upload.lock_content(db)
-                if not committing or not await db.scalar(
-                    select(DocumentStorage.id).where(
-                        DocumentStorage.storage_ref == stored.storage_ref
-                    )
-                ):
-                    await storage.delete_document(
-                        stored.storage_ref,
-                        tenant_id=str(tenant_id),
-                        patient_id=str(pid_uuid),
-                    )
+                # The fresh transaction sees committed receipts even after a
+                # lost acknowledgement. Never delete by a bare storage key.
+                await archive.rollback_cleanup()
             except Exception:
                 logger.error("provider_upload_cleanup_unconfirmed")
-            finally:
-                if committing:
-                    await db.rollback()
         if isinstance(exc, (HTTPException, asyncio.CancelledError)):
             raise
         if isinstance(exc, UploadConflict):
