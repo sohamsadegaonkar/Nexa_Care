@@ -1132,3 +1132,9 @@ real disposable PostgreSQL and Redis. No changes to retention, destruction
 authority, emergency categories, consent grants, evidence disclosure or
 deployment. A final check cannot revoke bytes already released. Deployment,
 backup restore and cloud key destruction require independent qualification.
+
+Confirm the access block before deleting patient-self source objects. A missing
+or pending block requires operator action. Report cleanup and lifecycle state
+separately. Destruction of a live key alone cannot establish historical backup
+irrecoverability. The erasure API must leave that flag false without independent
+evidence covering backups and restoration.

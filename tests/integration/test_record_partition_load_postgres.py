@@ -80,6 +80,8 @@ async def _page(db, patient, cursor, expected):
 
 async def _probe(engine, label, patients, histories, depth, capsys):
     samples = []
+    connections = []
+    reads = []
     active = peak = queries = 0
 
     def checkout(*args):
@@ -106,7 +108,12 @@ async def _probe(engine, label, patients, histories, depth, capsys):
         for _ in range(100 // len(patients)):
             start = perf_counter()
             async with AsyncSession(engine) as db:
+                await db.connection()
+                connected = perf_counter()
                 await _page(db, patient, cursor, expected)
+                finished = perf_counter()
+            connections.append((connected - start) * 1000)
+            reads.append((finished - connected) * 1000)
             samples.append((perf_counter() - start) * 1000)
 
     try:
@@ -120,16 +127,21 @@ async def _probe(engine, label, patients, histories, depth, capsys):
             event.remove(engine.sync_engine, name, fn)
 
     assert active == 0 and 1 <= peak <= len(patients)
+    if len(patients) > 1:
+        assert peak > 1
     assert len(samples) == 100
     # Five bounded streams plus two registry lookups. No per-vital lookup.
     assert queries <= 8 * len(samples)
-    samples.sort()
+    def percentile(values, p):
+        return round(sorted(values)[math.ceil(len(values) * p / 100) - 1], 2)
+
     metrics = {
         "case": label, "n": len(samples), "peak_reader_connections": peak,
         "queries_per_read": queries / len(samples),
         "reads_per_second": round(len(samples) / duration, 1),
-        **{f"p{p}_ms": round(samples[math.ceil(len(samples) * p / 100) - 1], 2)
-           for p in (50, 95, 99)},
+        "acquire_p95_ms": percentile(connections, 95),
+        "read_p95_ms": percentile(reads, 95),
+        **{f"p{p}_ms": percentile(samples, p) for p in (50, 95, 99)},
     }
     with capsys.disabled():
         print("NEXA_RECORD_LOAD", json.dumps(metrics, sort_keys=True), flush=True)

@@ -179,10 +179,12 @@ async def test_erasure_happy_path(client, mock_db, mock_admin, env_setup):
         assert response.status_code == 200, response.text
         body = response.json()
         # A newly-generated DEK is patient-wrapped by default (DEFECT 7),
-        # so the local provider can truthfully reach full destruction.
+        # and the live key was destroyed. This fixture has no backup evidence.
         assert body["assurance_level"] == "patient_key_destroyed"
         assert body["wrapping_key_type"] == "patient"
-        assert body["historical_backup_irrecoverability_proven"] is True
+        assert body["status"] == "destroyed"
+        assert body["operator_action_required"] is False
+        assert body["historical_backup_irrecoverability_proven"] is False
 
         assert mock_db.dek_rows == []  # rows were deleted
 

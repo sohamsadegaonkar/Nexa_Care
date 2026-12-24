@@ -88,18 +88,25 @@ async def test_emergency_preparation_must_finish_before_success(registry, monkey
     assert audit.await_count == int(failure == "ledger")
 
 
-async def test_missing_erasure_evidence_cannot_record_success(monkeypatch):
+@pytest.mark.parametrize("state", [None, "requested", "unknown", "operator_action_required"])
+async def test_missing_erasure_evidence_cannot_record_success(monkeypatch, state):
     provider = sample_provider_context()
     pid = uuid.uuid4()
     db, kms = AsyncMock(), AsyncMock()
-    db.execute.return_value = registry_row(None)
+    evidence = None if state is None else SimpleNamespace(
+        status=state, assurance_level="active_access_blocked", wrapping_key_type="shared",
+        retry_required=False, operator_action_required=False,
+    )
+    db.execute.return_value = registry_row(evidence)
     kms.destroy_dek.return_value = True
     audit = AsyncMock(return_value=None)
     monkeypatch.setattr("app.observability.audit_ledger.append_audit_log_or_503", audit)
-    monkeypatch.setattr(patient_routes, "delete_patient_external_record_sources",
-                        AsyncMock(return_value=0))
+    cleanup = AsyncMock(return_value=0)
+    monkeypatch.setattr(patient_routes, "delete_patient_external_record_sources", cleanup)
     request = patient_routes.ErasureRequest(confirmation=f"ERASE-{pid}", reason="private-synthetic")
-    response = await patient_routes.erase_patient_data(pid, request, provider, db)
+    response = await patient_routes.erase_patient_data(pid, request, provider, db, kms=kms)
+    cleanup.assert_not_awaited()
+    assert audit.await_args.kwargs["metadata"]["patient_external_source_cleanup"] == "not_attempted"
     assert response.operator_action_required
     assert not response.historical_backup_irrecoverability_proven
     assert [c.kwargs["status"] for c in audit.await_args_list] == [

@@ -335,33 +335,46 @@ async def erase_patient_data(
     # Establish the canonical erasure tombstone / DEK access block first.
     destroy_succeeded = await kms.destroy_dek(patient_id_str, db)
 
-    # Patient-self external-record sources use the independent document-
-    # storage encryption key, so DEK destruction alone cannot erase them.
-    source_cleanup_succeeded = True
-    deleted_source_count = 0
-    try:
-        deleted_source_count = await delete_patient_external_record_sources(
-            db,
-            patient_id=patient_id_str,
-        )
-    except PatientExternalSourceErasureUnavailable:
-        source_cleanup_succeeded = False
-
-    from sqlalchemy import select as _select
-
     from app.models.erasure_tombstone import ErasureStatus, PatientErasureTombstone
     from app.security.erasure_registry import mark_operator_action_required
 
-    tombstone = (
-        await db.execute(
-            _select(PatientErasureTombstone).where(
-                PatientErasureTombstone.patient_ref == patient_id_str
+    # Patient sources use a separate key. Require evidence of an access
+    # block before any irreversible storage operation, even on a retry.
+    lookup = (
+        select(PatientErasureTombstone)
+        .where(PatientErasureTombstone.patient_ref == patient_id_str)
+        .execution_options(populate_existing=True)
+    )
+    blocked = {
+        ErasureStatus.ACCESS_BLOCKED.value,
+        ErasureStatus.KEY_DISABLED.value,
+        ErasureStatus.DELETION_SCHEDULED.value,
+        ErasureStatus.DESTROYED.value,
+    }
+    tombstone = (await db.execute(lookup)).scalar_one_or_none()
+    cleanup = "not_attempted"
+    deleted_source_count = 0
+    if destroy_succeeded and tombstone is not None and tombstone.status in blocked:
+        try:
+            deleted_source_count = await delete_patient_external_record_sources(
+                db, patient_id=patient_id_str
             )
-        )
-    ).scalar_one_or_none()
+            cleanup = "completed"
+        except PatientExternalSourceErasureUnavailable:
+            # A failed metadata query may have left the transaction aborted.
+            await db.rollback()
+            cleanup = "operator_action_required"
 
-    if tombstone is not None and not source_cleanup_succeeded:
-        if tombstone.status != ErasureStatus.OPERATOR_ACTION_REQUIRED.value:
+        # Cleanup may have committed or rolled back. Reload durable state
+        # before reporting it, including flags set by another transaction.
+        latest = lookup.with_for_update() if cleanup != "completed" else lookup
+        tombstone = (await db.execute(latest)).scalar_one_or_none()
+        if (
+            cleanup == "operator_action_required"
+            and tombstone is not None
+            and tombstone.status in blocked
+            and not tombstone.operator_action_required
+        ):
             await mark_operator_action_required(
                 db,
                 tombstone,
@@ -369,58 +382,40 @@ async def erase_patient_data(
                 retry_required=True,
             )
             await db.commit()
-        destroy_succeeded = False
 
+    known_states = {status.value for status in ErasureStatus}
+    lifecycle = (
+        tombstone.status
+        if tombstone is not None and tombstone.status in known_states
+        else "unknown"
+    )
+    succeeded = (
+        destroy_succeeded
+        and cleanup == "completed"
+        and tombstone is not None
+        and tombstone.status in blocked
+        and not tombstone.operator_action_required
+        and not tombstone.retry_required
+    )
     await append_audit_log_or_503(
         audit_context=current_audit_context(AuditDomain.PATIENT_RECORD),
         actor_uid=provider.actor_uid,
         event_type="CRYPTOGRAPHIC_ERASURE_COMPLETED",
         target_id=patient_id_str,
-        status=(
-            "SUCCESS"
-            if (
-                destroy_succeeded
-                and source_cleanup_succeeded
-                and tombstone is not None
-                and not tombstone.operator_action_required
-                and tombstone.status in {
-                    ErasureStatus.ACCESS_BLOCKED.value,
-                    ErasureStatus.KEY_DISABLED.value,
-                    ErasureStatus.DELETION_SCHEDULED.value,
-                    ErasureStatus.DESTROYED.value,
-                }
-            )
-            else "OPERATOR_ACTION_REQUIRED"
-        ),
+        status="SUCCESS" if succeeded else "OPERATOR_ACTION_REQUIRED",
         metadata={
-            "patient_external_source_cleanup": (
-                "completed"
-                if source_cleanup_succeeded
-                else "operator_action_required"
-            ),
+            "patient_external_source_cleanup": cleanup,
             "deleted_source_count": deleted_source_count,
+            "erasure_status": lifecycle,
         },
     )
 
-    if tombstone is None:
-        return ErasureResponse(
-            status="unknown",
-            patient_id=patient_id_str,
-            assurance_level="unknown",
-            wrapping_key_type="unknown",
-            operator_action_required=True,
-            historical_backup_irrecoverability_proven=False,
-        )
-
     return ErasureResponse(
-        status=tombstone.status,
+        status=lifecycle,
         patient_id=patient_id_str,
-        assurance_level=tombstone.assurance_level,
-        wrapping_key_type=tombstone.wrapping_key_type,
-        operator_action_required=tombstone.operator_action_required,
-        historical_backup_irrecoverability_proven=(
-            source_cleanup_succeeded
-            and tombstone.wrapping_key_type == "patient"
-            and tombstone.assurance_level == "patient_key_destroyed"
-        ),
+        assurance_level=tombstone.assurance_level if tombstone is not None else "unknown",
+        wrapping_key_type=tombstone.wrapping_key_type if tombstone is not None else "unknown",
+        operator_action_required=not succeeded,
+        # No independent backup inventory or restore evidence is available here.
+        historical_backup_irrecoverability_proven=False,
     )
