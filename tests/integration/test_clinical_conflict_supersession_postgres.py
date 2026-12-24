@@ -1873,18 +1873,21 @@ async def test_scenario_23_production_upload_revalidates_related_source(
             assert len(relations) == 1
             assert relations[0].related_document_id == related_id
             assert list(tmp_path.rglob("*.bin")) == accepted_objects
-            assert (
-                await db.scalar(
-                    text(
-                        "SELECT count(*) FROM audit_outbox WHERE tenant_id=:tenant AND event_type='PROVIDER_OBJECT_RECOVERY'"
-                    ),
-                    {"tenant": str(tenant)},
-                )
-                == 1
+            recovery = await db.scalars(
+                text("""SELECT event_type FROM public.audit_outbox
+                        WHERE tenant_id=:tenant AND event_type IN
+                            ('PROVIDER_OBJECT_RECOVERY', 'PROVIDER_OBJECT_RECOVERY_REQUESTED')
+                        ORDER BY event_type"""),
+                {"tenant": str(tenant)},
             )
+            assert list(recovery) == [
+                "PROVIDER_OBJECT_RECOVERY",
+                "PROVIDER_OBJECT_RECOVERY_REQUESTED",
+            ]
             await db.execute(
                 text("""DELETE FROM public.audit_outbox WHERE patient_id = :patient
-                        OR (tenant_id = :tenant AND event_type = 'PROVIDER_OBJECT_RECOVERY')"""),
+                        OR (tenant_id = :tenant AND event_type IN
+                            ('PROVIDER_OBJECT_RECOVERY', 'PROVIDER_OBJECT_RECOVERY_REQUESTED'))"""),
                 {"patient": str(patient), "tenant": str(tenant)},
             )
             await db.commit()

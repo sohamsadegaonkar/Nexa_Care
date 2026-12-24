@@ -847,13 +847,19 @@ async def test_encrypted_archive_recovery_after_abrupt_exit(flow, monkeypatch, m
             patch.setattr(journal, "enqueue_audit_event", reject_request)
         elif mode == "lost_delete_ack":
             unlink = type(original).unlink
+            deleted = []
 
             def delete_and_disconnect(path):
                 unlink(path)
-                raise ConnectionError("synthetic lost acknowledgement")
+                if path == original:
+                    deleted.append(path)
+                    raise ConnectionError("synthetic lost acknowledgement")
 
             patch.setattr(type(original), "unlink", delete_and_disconnect)
-            assert (await sweep(dry_run=False))["held"] == 1
+            # Other scenarios intentionally leave held rows in this shared
+            # database. Check the exact file and tenant, not a global total.
+            assert (await sweep(dry_run=False)).get("held", 0) >= 1
+            assert deleted == [original]
             assert not original.exists()
             assert (await receipt())["state"] == "stored"
             async with flow.factory() as observer:
