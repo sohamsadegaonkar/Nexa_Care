@@ -55,6 +55,8 @@ LEGAL_PROVIDER_JOB_TRANSITIONS = MappingProxyType(
         ),
         _S.SUBMITTED.value: frozenset(
             {
+                _S.RECONCILING.value,
+                _S.PROVIDER_UNREACHABLE_MANUAL_REVIEW.value,
                 _S.IN_PROGRESS.value,
                 _S.SUCCEEDED.value,
                 _S.LOCAL_WAIT_EXPIRED.value,
@@ -64,6 +66,8 @@ LEGAL_PROVIDER_JOB_TRANSITIONS = MappingProxyType(
         ),
         _S.IN_PROGRESS.value: frozenset(
             {
+                _S.RECONCILING.value,
+                _S.PROVIDER_UNREACHABLE_MANUAL_REVIEW.value,
                 _S.SUCCEEDED.value,
                 _S.LOCAL_WAIT_EXPIRED.value,
                 _S.FAILED_RETRYABLE.value,
@@ -165,6 +169,10 @@ class ProviderReconciliationClaim:
     claimed_version: int
     reconciliation_attempt_number: int
     reconciliation_deadline_at: datetime | None
+
+
+class LeaseLost(RuntimeError):
+    """A late callback must not mutate a newer attempt or consume its budget."""
 
 
 class ProviderJobLifecycleError(RuntimeError):
@@ -394,6 +402,7 @@ async def _lock_attempt(
     row = (
         await db.execute(
             select(ExtractionProviderJobRecord)
+            .execution_options(populate_existing=True)
             .where(
                 ExtractionProviderJobRecord.id
                 == _uuid(provider_attempt_id, "ASYNC_PROVIDER_ATTEMPT_NOT_FOUND")
@@ -465,6 +474,23 @@ async def _transition_locked(
     if target == _S.PROVIDER_UNREACHABLE_MANUAL_REVIEW.value:
         response_complete = False
         result_retrieval_complete = False
+    if target == _S.FETCHING_RESULTS.value:
+        # Commit a bounded retrieval lease before reading any remote pages.
+        # A crash during retrieval must leave enough time to reclaim it.
+        # This deadline is pinned once and never extended on retry.
+        if row.result_retrieval_deadline_at is None:
+            row.result_retrieval_deadline_at = now + timedelta(hours=1)
+            row.reconciliation_deadline_at = row.result_retrieval_deadline_at
+            row.reconciliation_attempt_count = 0
+        row.next_reconcile_at = min(
+            now + timedelta(minutes=15), row.result_retrieval_deadline_at
+        )
+    elif (
+        target == _S.RECONCILING.value
+        and row.status == _S.FETCHING_RESULTS.value
+        and next_reconcile_at is _UNSET
+    ):
+        row.next_reconcile_at = now + timedelta(seconds=5)
     row.status = target
     if provider_started_at is not _UNSET:
         row.provider_started_at = provider_started_at
@@ -681,6 +707,7 @@ async def claim_due_provider_reconciliations(
     window_seconds: int = 900,
     interval_seconds: int = 2,
     batch_size: int = 25,
+    include_submitted: bool = False,
     now: datetime | None = None,
 ) -> list[ProviderReconciliationClaim]:
     """Claim due rows with PostgreSQL ``FOR UPDATE SKIP LOCKED``."""
@@ -695,15 +722,22 @@ async def claim_due_provider_reconciliations(
         )
     if not 1 <= batch_size <= 100:
         raise ProviderJobLifecycleError("ASYNC_PROVIDER_RECONCILIATION_BATCH_INVALID")
-    evaluated_at = _utc(now)
+    evaluated_at = (
+        _utc(now)
+        if now is not None
+        else await db.scalar(select(func.clock_timestamp()))
+    )
+    states = [_S.LOCAL_WAIT_EXPIRED.value, _S.RECONCILING.value]
+    if include_submitted:
+        states.extend(
+            [_S.SUBMITTED.value, _S.IN_PROGRESS.value, _S.FETCHING_RESULTS.value]
+        )
     rows = (
         (
             await db.execute(
                 select(ExtractionProviderJobRecord)
                 .where(
-                    ExtractionProviderJobRecord.status.in_(
-                        [_S.LOCAL_WAIT_EXPIRED.value, _S.RECONCILING.value]
-                    ),
+                    ExtractionProviderJobRecord.status.in_(states),
                     or_(
                         ExtractionProviderJobRecord.next_reconcile_at.is_(None),
                         ExtractionProviderJobRecord.next_reconcile_at <= evaluated_at,
@@ -724,9 +758,26 @@ async def claim_due_provider_reconciliations(
     )
     claims: list[ProviderReconciliationClaim] = []
     for row in rows:
-        if row.reconciliation_attempt_count >= max_attempts or (
-            row.reconciliation_deadline_at is not None
-            and row.reconciliation_deadline_at <= evaluated_at
+        # Never replay an unbound start indefinitely after a long outage.
+        replay_expired = row.provider_job_id is None and (
+            row.provider_started_at is None
+            or row.provider_started_at <= evaluated_at - timedelta(days=1)
+        )
+        # A successful token replay consumed a submission claim. Give the
+        # first bound status poll its own budget, under the original deadline.
+        if (
+            row.status == _S.SUBMITTED.value
+            and row.provider_job_id
+            and row.last_reconciled_at is not None
+        ):
+            row.reconciliation_attempt_count = 0
+        if (
+            replay_expired
+            or row.reconciliation_attempt_count >= max_attempts
+            or (
+                row.reconciliation_deadline_at is not None
+                and row.reconciliation_deadline_at <= evaluated_at
+            )
         ):
             await _transition_locked(
                 db,
@@ -749,7 +800,12 @@ async def claim_due_provider_reconciliations(
             audit=False,
             force_same_state_mutation=True,
             last_reconciled_at=evaluated_at,
-            next_reconcile_at=evaluated_at + timedelta(seconds=interval_seconds),
+            next_reconcile_at=evaluated_at
+            + timedelta(
+                seconds=max(60, interval_seconds)
+                if include_submitted
+                else interval_seconds
+            ),
             increment_reconciliation=True,
         )
         claims.append(_claim_from(row))
@@ -775,7 +831,20 @@ async def apply_reconciliation_outcome(
     row = await _lock_attempt(db, claim.provider_attempt_id)
     if row.version != claim.claimed_version or row.status != _S.RECONCILING.value:
         raise ProviderJobLifecycleError("ASYNC_PROVIDER_STALE_RECONCILIATION_CLAIM")
-    now = _utc(occurred_at)
+    now = (
+        _utc(occurred_at)
+        if occurred_at is not None
+        else await db.scalar(select(func.clock_timestamp()))
+    )
+    if row.last_reconciled_at is not None and (
+        row.next_reconcile_at is None
+        or row.next_reconcile_at <= now
+        or (
+            row.reconciliation_deadline_at is not None
+            and row.reconciliation_deadline_at <= now
+        )
+    ):
+        raise ProviderJobLifecycleError("ASYNC_PROVIDER_STALE_RECONCILIATION_CLAIM")
     kind = outcome.outcome
     if kind is ReconciliationOutcomeType.SUBMITTED:
         return await _transition_locked(
@@ -785,6 +854,7 @@ async def apply_reconciliation_outcome(
             expected_version=claim.claimed_version,
             now=now,
             provider_job_id=outcome.provider_job_id,
+            next_reconcile_at=now + timedelta(seconds=interval_seconds),
         )
     if kind is ReconciliationOutcomeType.SUCCEEDED:
         return await _transition_locked(
@@ -811,9 +881,20 @@ async def apply_reconciliation_outcome(
             now=now,
         )
     if kind is ReconciliationOutcomeType.IN_PROGRESS:
-        target = _S.RECONCILING.value
-    else:
-        target = _S.RECONCILING.value
+        if not row.provider_job_id:
+            raise ProviderJobLifecycleError("ASYNC_PROVIDER_ID_REQUIRED")
+        # An authoritative pending response consumes time but is not a failed
+        # visibility attempt. The original deadline still bounds polling.
+        row.reconciliation_attempt_count = max(0, row.reconciliation_attempt_count - 1)
+        return await _transition_locked(
+            db,
+            row=row,
+            target=_S.IN_PROGRESS.value,
+            expected_version=claim.claimed_version,
+            now=now,
+            next_reconcile_at=now + timedelta(seconds=interval_seconds),
+        )
+    target = _S.RECONCILING.value
     exhausted = row.reconciliation_attempt_count >= max_attempts or (
         row.reconciliation_deadline_at is not None
         and row.reconciliation_deadline_at <= now

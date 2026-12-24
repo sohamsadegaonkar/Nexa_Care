@@ -11,12 +11,13 @@ import hmac
 import json
 import logging
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.async_textract import (
@@ -27,16 +28,23 @@ from app.ai.async_textract import (
 from app.ai.extractor import (
     DocumentExtractionError,
     ProviderResponseError,
-    ProviderTimeoutError,
 )
-from app.models.pipeline import ExtractionJob, ExtractionProviderJobRecord
+from app.models.pipeline import (
+    DocumentStorage,
+    ExtractionJob,
+    ExtractionProviderJobRecord,
+)
 from app.core.document_processing_gate import (
     DelegatedClinicalTrustError,
     quarantine_delegated_clinical_trust_denial,
     recheck_delegated_document_processing_trust,
 )
-from app.services.patient_external_record_source_safety import PatientSourceSafetyError
+from app.services.patient_external_record_source_safety import (
+    PatientSourceSafetyError,
+    qualify_patient_source_for_extraction,
+)
 from app.services.provider_ingestion_worker import LeaseLost, authorized_source_query
+from app.services.provider_object_receipts import STAGE, ObjectReceipt
 from app.services.provider_job_lifecycle import (
     ProviderJobLifecycleError,
     ProviderJobStatus,
@@ -51,6 +59,9 @@ from app.services.provider_job_lifecycle import (
 )
 from app.services.textract_source_staging import (
     PreparedTextractSource,
+    read_staged_source,
+    record_staged_source,
+    reserve_staged_source,
     TextractSourceStager,
     TextractSourceStagingError,
 )
@@ -133,6 +144,7 @@ BeforeSourceRetrievalGuard = Callable[[], Awaitable[None]]
 
 
 async def _delete_staged_source_without_replacing_denial(
+    db: AsyncSession,
     stager: TextractSourceStager,
     *,
     tenant_id: uuid.UUID,
@@ -142,9 +154,13 @@ async def _delete_staged_source_without_replacing_denial(
 
     try:
         await stager.delete(
-            tenant_id=tenant_id, provider_attempt_id=provider_attempt_id
+            db=db, tenant_id=tenant_id, provider_attempt_id=provider_attempt_id
         )
+        await db.commit()
     except Exception:  # noqa: BLE001 - cleanup is not an authorization decision
+        # A failed connection may also reject rollback. Preserve the denial.
+        with suppress(Exception):
+            await db.rollback()
         logger.warning("delegated_staging_cleanup_failed")
 
 
@@ -172,7 +188,7 @@ async def _mark_pre_submission_denial(
         )
         await db.commit()
         await _delete_staged_source_without_replacing_denial(
-            stager, tenant_id=current.tenant_id, provider_attempt_id=current.id
+            db, stager, tenant_id=current.tenant_id, provider_attempt_id=current.id
         )
 
 
@@ -208,35 +224,31 @@ async def _quarantine_retrieval_denial(
     job_id: uuid.UUID,
     error_code: str,
     stager: TextractSourceStager,
+    verify_ownership: Callable[[], Awaitable[None]],
 ) -> None:
     """Persist only value-free lifecycle and denial state after trust loss."""
 
-    await quarantine_delegated_clinical_trust_denial(
-        db=db, job_id=job_id, error_code=error_code
-    )
-    current = (
-        await db.execute(
-            select(ExtractionProviderJobRecord)
-            .where(ExtractionProviderJobRecord.id == provider_attempt_id)
-            .with_for_update()
+    async def stop_attempt() -> None:
+        await verify_ownership()
+        current = await db.get(
+            ExtractionProviderJobRecord, provider_attempt_id, populate_existing=True
         )
-    ).scalar_one_or_none()
-    if current is not None and current.status in {
-        ProviderJobStatus.SUCCEEDED.value,
-        ProviderJobStatus.FETCHING_RESULTS.value,
-        ProviderJobStatus.VALIDATING_COMPLETE_RESULT.value,
-    }:
+        if current is None or current.job_id != job_id:
+            raise LeaseLost
         await transition_provider_attempt(
             db,
-            provider_attempt_id=current.id,
+            provider_attempt_id=provider_attempt_id,
             expected_version=current.version,
             target_status=ProviderJobStatus.FAILED_TERMINAL,
         )
-        await db.commit()
-    if current is not None:
-        await _delete_staged_source_without_replacing_denial(
-            stager, tenant_id=current.tenant_id, provider_attempt_id=current.id
-        )
+
+    # Parent, denial event and terminal provider state share one commit.
+    job = await quarantine_delegated_clinical_trust_denial(
+        db=db, job_id=job_id, error_code=error_code, verify_ownership=stop_attempt
+    )
+    await _delete_staged_source_without_replacing_denial(
+        db, stager, tenant_id=job.tenant_id, provider_attempt_id=provider_attempt_id
+    )
 
 
 async def prepare_and_create_provider_attempt(
@@ -355,6 +367,7 @@ async def start_async_provider_attempt(
         expected_version=row.version,
         expected_page_count=prepared.page_count,
     )
+    write_id = await reserve_staged_source(db, prepared)
     await db.commit()
 
     submitting_version = row.version
@@ -374,7 +387,15 @@ async def start_async_provider_attempt(
         await assert_owner()
 
     try:
-        staged = await stager.stage(prepared, before_write=before_write)
+        staged = await stager.stage(
+            prepared, before_write=before_write, write_id=write_id
+        )
+        await assert_owner(lock=True)
+        await record_staged_source(db, prepared, staged)
+        await db.commit()
+        # An ETag does not prove an immutable provider read or delete.
+        if not staged.version_id:
+            raise TextractSourceStagingError("ASYNC_PROVIDER_STAGING_VERSION_REQUIRED")
     except (
         TextractSourceStagingError,
         PatientSourceSafetyError,
@@ -413,7 +434,25 @@ async def start_async_provider_attempt(
             provider_request_fingerprint=row.provider_request_fingerprint,
             provider_attempt_id=str(row.id),
         )
-    except ProviderTimeoutError:
+    except DocumentExtractionError as exc:
+        if not exc.retryable:
+            await assert_owner(lock=True)
+            await transition_provider_attempt(
+                db,
+                provider_attempt_id=provider_attempt_id,
+                expected_version=submitting_version,
+                target_status=ProviderJobStatus.FAILED_TERMINAL,
+            )
+            await db.commit()
+            await _delete_staged_source_without_replacing_denial(
+                db,
+                stager,
+                tenant_id=row.tenant_id,
+                provider_attempt_id=provider_attempt_id,
+            )
+            raise
+        # Remote acceptance may have succeeded. Retain staging and reconcile
+        # using the original token even on an ambiguous transport failure.
         await assert_owner(lock=True)
         await mark_local_wait_expired(
             db,
@@ -427,23 +466,6 @@ async def start_async_provider_attempt(
             ProviderJobStatus.LOCAL_WAIT_EXPIRED.value,
             prepared.page_count,
         )
-    except DocumentExtractionError as exc:
-        await assert_owner(lock=True)
-        await transition_provider_attempt(
-            db,
-            provider_attempt_id=provider_attempt_id,
-            expected_version=submitting_version,
-            target_status=(
-                ProviderJobStatus.FAILED_RETRYABLE
-                if exc.retryable
-                else ProviderJobStatus.FAILED_TERMINAL
-            ),
-        )
-        await db.commit()
-        await _delete_staged_source_without_replacing_denial(
-            stager, tenant_id=row.tenant_id, provider_attempt_id=provider_attempt_id
-        )
-        raise
     await assert_owner(lock=True)
     row = await bind_submitted_provider_job(
         db,
@@ -496,6 +518,7 @@ def make_textract_reconciliation_callback(
             if (
                 row.status != ProviderJobStatus.RECONCILING.value
                 or row.version != claim.claimed_version
+                or row.provider_job_id != claim.provider_job_id
             ):
                 raise LeaseLost
             tenant_id, attempt_id, attempt_number = (
@@ -517,13 +540,26 @@ def make_textract_reconciliation_callback(
                 ExtractionProviderJobRecord.status
                 == ProviderJobStatus.RECONCILING.value,
                 ExtractionProviderJobRecord.version == claim.claimed_version,
+                or_(
+                    ExtractionProviderJobRecord.last_reconciled_at.is_(None),
+                    ExtractionProviderJobRecord.next_reconcile_at
+                    > func.clock_timestamp(),
+                ),
+                or_(
+                    ExtractionProviderJobRecord.reconciliation_deadline_at.is_(None),
+                    ExtractionProviderJobRecord.reconciliation_deadline_at
+                    > func.clock_timestamp(),
+                ),
             )
 
             async def verify_ownership() -> None:
                 # The denial transaction locks the parent and checks the claim
                 # version separately. The grant must still match as well.
-                if (await db.execute(binding.with_for_update())).one_or_none() is None:
+                if (await db.execute(query.with_for_update())).one_or_none() is None:
                     raise LeaseLost
+                # Authority loss while polling or replaying a timeout is not
+                # proof of a remote stop. Hold the version with the denial.
+                await ObjectReceipt(STAGE, tenant_id, attempt_id).hold(db)
 
             async def current_claim() -> None:
                 await recheck_delegated_document_processing_trust(job=job, db=db)
@@ -573,7 +609,21 @@ def make_textract_reconciliation_callback(
                     raise ProviderJobLifecycleError(
                         "ASYNC_PROVIDER_CLIENT_TOKEN_MISMATCH"
                     )
-                staged = await stager.stage(prepared, before_write=current_claim)
+                prior = await read_staged_source(db, prepared)
+                staged = await stager.stage(
+                    prepared,
+                    before_write=current_claim,
+                    allow_create=prior["state"] == "reserved",
+                    write_id=prior["write_id"],
+                )
+                if (await db.execute(query.with_for_update())).one_or_none() is None:
+                    raise LeaseLost
+                await record_staged_source(db, prepared, staged)
+                await db.commit()
+                if not staged.version_id:
+                    return ProviderReconciliationOutcome(
+                        ReconciliationOutcomeType.FAILED_TERMINAL
+                    )
                 # Staging may await, so authorize once more immediately before
                 # provider submission.
                 await current_claim()
@@ -594,9 +644,6 @@ def make_textract_reconciliation_callback(
                     reconciliation_claim=(attempt_id, claim.claimed_version),
                     verify_ownership=verify_ownership,
                 )
-                await _delete_staged_source_without_replacing_denial(
-                    stager, tenant_id=tenant_id, provider_attempt_id=attempt_id
-                )
                 return ProviderReconciliationOutcome(
                     ReconciliationOutcomeType.FAILED_TERMINAL
                 )
@@ -610,123 +657,250 @@ def make_textract_reconciliation_callback(
     return callback
 
 
+async def drain_provider_results(
+    factory,
+    *,
+    provider: AsyncTextractProvider,
+    stager: TextractSourceStager,
+    batch_size: int = 25,
+) -> None:
+    """Consume durable successes, isolating a failed retrieval from its peers."""
+    if not 1 <= batch_size <= 100:
+        raise ValueError("Result batch out of bounds")
+    from app.services.pipeline_orchestrator import publish_async_result
+
+    async with factory() as db:
+        ids = list(
+            await db.scalars(
+                select(ExtractionProviderJobRecord.id)
+                .join(
+                    ExtractionJob,
+                    ExtractionJob.id == ExtractionProviderJobRecord.job_id,
+                )
+                .where(
+                    ExtractionProviderJobRecord.status == "SUCCEEDED",
+                    ExtractionJob.status == "extracting",
+                    ExtractionJob.attempt_count
+                    == ExtractionProviderJobRecord.job_attempt_number,
+                )
+                .order_by(
+                    ExtractionProviderJobRecord.updated_at,
+                    ExtractionProviderJobRecord.id,
+                )
+                .limit(batch_size)
+            )
+        )
+    for attempt_id in ids:
+        async with factory() as db:
+            try:
+                await retrieve_and_complete_provider_attempt(
+                    db,
+                    provider_attempt_id=attempt_id,
+                    provider=provider,
+                    stager=stager,
+                    handoff=publish_async_result,
+                )
+            except (LeaseLost, DelegatedClinicalTrustError):
+                await db.rollback()
+            except Exception:
+                await db.rollback()
+                logger.warning("provider_handoff_deferred")
+    async with factory() as db:
+        await stager.cleanup_terminal_attempts(db, batch_size=batch_size)
+        await db.commit()
+
+
 async def retrieve_and_complete_provider_attempt(
     db: AsyncSession,
     *,
     provider_attempt_id: uuid.UUID,
     provider: AsyncTextractProvider,
     stager: TextractSourceStager,
+    handoff: Callable[..., Awaitable[None]],
 ) -> Any:
-    """Retrieve all pages, clean staging, then mark the attempt COMPLETE.
-
-    The returned document is handed to the caller only after cleanup succeeds;
-    no candidate/evidence write occurs in this operational function.
-    """
-
-    row = (
-        await db.execute(
-            select(ExtractionProviderJobRecord)
-            .where(ExtractionProviderJobRecord.id == provider_attempt_id)
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
+    """Claim a complete remote result. The runtime handoff owns the final commit."""
+    row = await db.scalar(
+        select(ExtractionProviderJobRecord)
+        .where(ExtractionProviderJobRecord.id == provider_attempt_id)
+        .execution_options(populate_existing=True)
+        .with_for_update(skip_locked=True)
+    )
     if row is None or row.status != ProviderJobStatus.SUCCEEDED.value:
         raise ProviderJobLifecycleError("ASYNC_PROVIDER_RESULT_NOT_READY")
     if row.provider_job_id is None or row.expected_page_count is None:
         raise ProviderJobLifecycleError("ASYNC_PROVIDER_RESULT_METADATA_INVALID")
+    job = await db.get(ExtractionJob, row.job_id, populate_existing=True)
+    if job is None:
+        raise LeaseLost
+    job_id, tenant_id = job.id, row.tenant_id
+    version = row.version
+    binding = authorized_source_query(job, row.job_attempt_number)
+    source = None
+    fetching = False
+
+    async def verify_ownership() -> None:
+        current = select(ExtractionProviderJobRecord.id).where(
+            ExtractionProviderJobRecord.id == provider_attempt_id,
+            ExtractionProviderJobRecord.version == version,
+            ExtractionProviderJobRecord.status
+            == ("FETCHING_RESULTS" if fetching else "SUCCEEDED"),
+        )
+        if fetching:
+            current = current.where(
+                ExtractionProviderJobRecord.next_reconcile_at > func.clock_timestamp()
+            )
+        if await db.scalar(current.with_for_update()) is None:
+            raise LeaseLost
+        bound = (await db.execute(binding.with_for_update())).one_or_none()
+        if bound is None or (source is not None and tuple(bound) != source):
+            raise LeaseLost
+
     try:
         await _recheck_attempt_trust(db, provider_attempt_id=row.id)
-    except DelegatedClinicalTrustError as exc:
-        await _quarantine_retrieval_denial(
+        await verify_ownership()
+        if (
+            row.result_retrieval_deadline_at is not None
+            and row.result_retrieval_deadline_at
+            <= await db.scalar(select(func.clock_timestamp()))
+        ):
+            raise ProviderResponseError("Async result recovery window expired")
+        row = await transition_provider_attempt(
             db,
             provider_attempt_id=row.id,
-            job_id=row.job_id,
-            error_code=exc.code,
-            stager=stager,
+            expected_version=version,
+            target_status=ProviderJobStatus.FETCHING_RESULTS,
         )
-        raise
-    row = await transition_provider_attempt(
-        db,
-        provider_attempt_id=row.id,
-        expected_version=row.version,
-        target_status=ProviderJobStatus.FETCHING_RESULTS,
-    )
-    await db.commit()
-    try:
+        version = row.version
+        fetching = True
+        await db.commit()
+
+        async def authorize() -> None:
+            await recheck_delegated_document_processing_trust(job=job, db=db)
+            # Check on every page, after cleanup and just before publication.
+            # The locally transitioned COMPLETE state is still uncommitted.
+            owned = binding.join_from(
+                ExtractionJob,
+                ExtractionProviderJobRecord,
+                ExtractionProviderJobRecord.job_id == ExtractionJob.id,
+            ).where(
+                ExtractionProviderJobRecord.id == provider_attempt_id,
+                ExtractionProviderJobRecord.version == row.version,
+                ExtractionProviderJobRecord.status == row.status,
+                ExtractionProviderJobRecord.next_reconcile_at > func.clock_timestamp(),
+            )
+            current = (await db.execute(owned)).one_or_none()
+            if current is None or (source is not None and tuple(current) != source):
+                raise LeaseLost
+
+        # Results can outlive the original local lease. Reauthenticate the
+        # entire source and compare to the immutable submission fingerprint.
+        source = tuple((await db.execute(binding)).one())
+        prepared = await stager.prepare_for_attempt(
+            db,
+            provider_attempt_id=provider_attempt_id,
+            before_source_retrieval=authorize,
+        )
+        await qualify_patient_source_for_extraction(
+            prepared.bytes_,
+            mime_type=prepared.content_type,
+            expected_hash=prepared.content_hash,
+        )
+        if (
+            row.provider_adapter != provider.adapter_identity
+            or row.provider_contract_version != provider.contract_version
+            or row.provider_request_fingerprint
+            != provider_request_fingerprint(
+                source_document_id=prepared.source_document_id,
+                source_content_hash=prepared.content_hash,
+                staging_bucket=prepared.bucket,
+                staging_key=prepared.key,
+                expected_page_count=prepared.page_count,
+            )
+        ):
+            raise ProviderResponseError("Async source binding mismatch")
+        del prepared
+        await authorize()
         result = await provider.retrieve_complete_result(
             provider_job_id=row.provider_job_id,
             expected_page_count=row.expected_page_count,
+            before_page=authorize,
         )
-        try:
-            await _recheck_attempt_trust(db, provider_attempt_id=row.id)
-        except DelegatedClinicalTrustError as exc:
-            await _quarantine_retrieval_denial(
-                db,
-                provider_attempt_id=row.id,
-                job_id=row.job_id,
-                error_code=exc.code,
-                stager=stager,
-            )
-            raise
+        # Snapshot the adapter's page count before another coroutine can reuse it.
         observed = provider.last_observed_page_count
+        await _recheck_attempt_trust(db, provider_attempt_id=row.id)
+        await verify_ownership()
         if observed != row.expected_page_count:
             raise ProviderResponseError("Async Textract page completeness failed")
         row = await transition_provider_attempt(
             db,
-            provider_attempt_id=row.id,
-            expected_version=row.version,
+            provider_attempt_id=provider_attempt_id,
+            expected_version=version,
             target_status=ProviderJobStatus.VALIDATING_COMPLETE_RESULT,
             response_complete=True,
             observed_page_count=observed,
         )
-        # Cleanup is deliberately before the durable COMPLETE transition and
-        # before any downstream candidate handoff.
-        await stager.delete(tenant_id=row.tenant_id, provider_attempt_id=row.id)
-        try:
-            # Cleanup is external I/O; a prior allow cannot authorize the
-            # result handoff after this awaited boundary.
-            await _recheck_attempt_trust(db, provider_attempt_id=row.id)
-        except DelegatedClinicalTrustError as exc:
-            await _quarantine_retrieval_denial(
-                db,
-                provider_attempt_id=row.id,
-                job_id=row.job_id,
-                error_code=exc.code,
-                stager=stager,
-            )
-            raise
+        await stager.delete(
+            db=db, tenant_id=tenant_id, provider_attempt_id=provider_attempt_id
+        )
+        await _recheck_attempt_trust(db, provider_attempt_id=row.id)
         row = await transition_provider_attempt(
             db,
-            provider_attempt_id=row.id,
+            provider_attempt_id=provider_attempt_id,
             expected_version=row.version,
             target_status=ProviderJobStatus.COMPLETE,
             response_complete=True,
             result_retrieval_complete=True,
             observed_page_count=observed,
         )
-        await db.commit()
+        document = await db.get(
+            DocumentStorage, job.document_id, populate_existing=True
+        )
+        await authorize()
+        await handoff(
+            db,
+            job=job,
+            document=document,
+            provider=provider,
+            result=result,
+            authorize_attempt=authorize,
+        )
         return result
-    except ProviderTimeoutError:
+    except (DelegatedClinicalTrustError, PatientSourceSafetyError) as exc:
+        await _quarantine_retrieval_denial(
+            db,
+            provider_attempt_id=provider_attempt_id,
+            job_id=job_id,
+            error_code=exc.code,
+            stager=stager,
+            verify_ownership=verify_ownership,
+        )
+        raise
+    except (DocumentExtractionError, TextractSourceStagingError) as exc:
         await db.rollback()
-        current = (
-            await db.execute(
-                select(ExtractionProviderJobRecord)
-                .where(ExtractionProviderJobRecord.id == provider_attempt_id)
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
-        if (
-            current is not None
-            and current.status == ProviderJobStatus.FETCHING_RESULTS.value
-        ):
-            await transition_provider_attempt(
-                db,
-                provider_attempt_id=current.id,
-                expected_version=current.version,
-                target_status=ProviderJobStatus.RECONCILING,
-            )
-            await db.commit()
+        await verify_ownership()
+        # Never hand off before cleanup. A transient storage failure can
+        # re-poll the bound job inside its fixed result window, never restart it.
+        retry = fetching and (
+            exc.retryable
+            if isinstance(exc, DocumentExtractionError)
+            else exc.code
+            in {
+                "ASYNC_PROVIDER_STAGING_CLEANUP_FAILED",
+                "ASYNC_PROVIDER_STAGING_UNAVAILABLE",
+            }
+        )
+        await transition_provider_attempt(
+            db,
+            provider_attempt_id=provider_attempt_id,
+            expected_version=version,
+            target_status=ProviderJobStatus.RECONCILING
+            if retry
+            else ProviderJobStatus.FAILED_TERMINAL,
+        )
+        await db.commit()
         raise
     except Exception:
+        # No partial pages, COMPLETE transition or candidate may survive.
+        # Expired FETCHING_RESULTS claims are collected by reconciliation.
         await db.rollback()
         raise

@@ -48,8 +48,11 @@ class _MemoryS3:
         self.put_calls = 0
         self.delete_calls = 0
 
-    def head_object(self, *, Bucket: str, Key: str, ChecksumMode: str):
-        assert ChecksumMode == "ENABLED"
+    def head_object(self, *, Bucket: str, Key: str, ChecksumMode=None, VersionId=None):
+        if VersionId is None:
+            assert ChecksumMode == "ENABLED"
+        else:
+            assert VersionId == "synthetic-version"
         try:
             return self.objects[(Bucket, Key)]
         except KeyError as exc:
@@ -61,6 +64,7 @@ class _MemoryS3:
         if key in self.objects:
             raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         self.objects[key] = {
+            "VersionId": "synthetic-version",
             "Metadata": kwargs["Metadata"],
             "ChecksumSHA256": kwargs["ChecksumSHA256"],
             "Body": kwargs["Body"],
@@ -69,9 +73,10 @@ class _MemoryS3:
             "SSEKMSKeyId": kwargs["SSEKMSKeyId"],
         }
 
-        return {}
+        return {"VersionId": "synthetic-version"}
 
-    def delete_object(self, *, Bucket: str, Key: str):
+    def delete_object(self, *, Bucket: str, Key: str, VersionId: str):
+        assert VersionId == "synthetic-version"
         self.delete_calls += 1
         self.objects.pop((Bucket, Key), None)
 
@@ -126,8 +131,11 @@ async def test_staging_is_sse_kms_idempotent_and_cleanup_is_repeatable():
     tenant = uuid.uuid4()
     attempt = uuid.uuid4()
     prepared = _prepared(source, tenant=tenant, attempt=attempt, document=uuid.uuid4())
-    first = await stager.stage(prepared, before_write=AsyncMock())
-    second = await stager.stage(prepared, before_write=AsyncMock())
+    write_id = uuid.uuid4().hex
+    first = await stager.stage(prepared, before_write=AsyncMock(), write_id=write_id)
+    second = await stager.stage(
+        prepared, before_write=AsyncMock(), write_id=write_id, allow_create=False
+    )
     assert first.reused is False
     assert second.reused is True
     assert s3.put_calls == 1
@@ -136,9 +144,67 @@ async def test_staging_is_sse_kms_idempotent_and_cleanup_is_repeatable():
     assert stored["ServerSideEncryption"] == "aws:kms"
     assert stored["SSEKMSKeyId"] == "alias/pilot"
     assert "filename" not in prepared.key.lower()
-    assert await stager.delete(tenant_id=tenant, provider_attempt_id=attempt) is None
-    assert await stager.delete(tenant_id=tenant, provider_attempt_id=attempt) is None
-    assert s3.delete_calls == 2
+    from app.services import textract_source_staging as module
+    from unittest.mock import patch
+    from types import SimpleNamespace
+
+    receipt = SimpleNamespace(
+        response_status=202,
+        retention_expires_at=None,
+        actor_id="SYSTEM_PIPELINE",
+        request_hash=prepared.content_hash,
+        response_payload={
+            "state": "stored",
+            "write_id": write_id,
+            "version": first.version_id,
+            "etag": None,
+            "patient": str(prepared.patient_id),
+            "document": str(prepared.source_document_id),
+            "location": module.namespace(f"{first.bucket}/{first.key}"),
+        },
+    )
+    db = AsyncMock()
+    db.scalar.return_value = SimpleNamespace(
+        status="COMPLETE",
+        patient_id=prepared.patient_id,
+        source_document_id=prepared.source_document_id,
+    )
+    with (
+        patch.object(module, "check_erasure_registry", AsyncMock()),
+        patch.object(module.ObjectReceipt, "read", AsyncMock(return_value=receipt)),
+        patch.object(module.ObjectReceipt, "mark", AsyncMock()),
+        patch.object(module.ObjectReceipt, "audit", AsyncMock()),
+    ):
+        from unittest.mock import Mock
+
+        with patch.object(receipt, "response_status", 200):
+            with pytest.raises(TextractSourceStagingError, match="CLEANUP_HELD"):
+                await stager.delete(
+                    db=db, tenant_id=tenant, provider_attempt_id=attempt
+                )
+            module.ObjectReceipt.audit.assert_not_awaited()
+            module.ObjectReceipt.mark.assert_not_awaited()
+            assert s3.delete_calls == 0
+
+        missing = ClientError({"Error": {"Code": "404"}}, "HeadObject")
+        with patch.object(
+            s3, "head_object", Mock(side_effect=[missing, stored])
+        ) as head:
+            with pytest.raises(TextractSourceStagingError, match="CLEANUP_HELD"):
+                await stager.delete(
+                    db=db, tenant_id=tenant, provider_attempt_id=attempt
+                )
+            head.assert_called_with(
+                Bucket=first.bucket, Key=first.key, VersionId=first.version_id
+            )
+            module.ObjectReceipt.mark.assert_not_awaited()
+            module.ObjectReceipt.audit.assert_not_awaited()
+            assert s3.delete_calls == 0
+        assert await stager.delete(db=db, tenant_id=tenant, provider_attempt_id=attempt)
+        assert not await stager.delete(
+            db=db, tenant_id=tenant, provider_attempt_id=attempt
+        )
+    assert s3.delete_calls == 1
 
 
 @pytest.mark.asyncio

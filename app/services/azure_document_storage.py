@@ -22,6 +22,7 @@ from app.services.document_storage import (
     DocumentStorage,
     DocumentStorageError,
     StoredDocument,
+    ReserveWrite,
     _aad,
     _key_bytes,
     _patient_aad,
@@ -122,7 +123,13 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
             raise DocumentStorageError("Azure document storage operation failed") from None
 
     async def _put(
-        self, data: bytes, *, patient_id: str, tenant_id: str | None, mime_type: str
+        self,
+        data: bytes,
+        *,
+        patient_id: str,
+        tenant_id: str | None,
+        mime_type: str,
+        reserve: ReserveWrite | None = None,
     ) -> StoredDocument:
         if not data or len(data) > _MAX_PLAINTEXT:
             raise DocumentStorageError("Unsupported document size")
@@ -132,12 +139,21 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
             nonce, data, self._bound_aad(key, patient_id, tenant_id)
         )
 
-        def upload(blob: Any) -> None:
-            blob.upload_blob(encrypted, overwrite=False, logging_enable=False)
+        if reserve is not None:
+            await reserve(key, hashlib.sha256(encrypted).hexdigest())
 
-        await asyncio.to_thread(self._with_blob, key, upload)
+        def upload(blob: Any) -> Any:
+            return blob.upload_blob(encrypted, overwrite=False, logging_enable=False)
+
+        response = await asyncio.to_thread(self._with_blob, key, upload) or {}
         return StoredDocument(
-            self._prefix + key, hashlib.sha256(data).hexdigest(), len(data), mime_type, key
+            self._prefix + key,
+            hashlib.sha256(data).hexdigest(),
+            len(data),
+            mime_type,
+            key,
+            version_id=response.get("version_id"),
+            etag=response.get("etag"),
         )
 
     async def _get(
@@ -180,9 +196,21 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
         await asyncio.to_thread(self._with_blob, key, delete)
 
     async def put_document(
-        self, data: bytes, *, tenant_id: str, patient_id: str, mime_type: str
+        self,
+        data: bytes,
+        *,
+        tenant_id: str,
+        patient_id: str,
+        mime_type: str,
+        reserve: ReserveWrite | None = None,
     ) -> StoredDocument:
-        return await self._put(data, patient_id=patient_id, tenant_id=tenant_id, mime_type=mime_type)
+        return await self._put(
+            data,
+            patient_id=patient_id,
+            tenant_id=tenant_id,
+            mime_type=mime_type,
+            reserve=reserve,
+        )
 
     async def get_document_bytes(
         self, storage_ref: str, *, tenant_id: str, patient_id: str
