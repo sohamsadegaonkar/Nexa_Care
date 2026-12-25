@@ -1567,6 +1567,7 @@ async def apply_failure_quarantine_terminal_disposition(
             return response
         case = await apply_failure_quarantine_disposition(
             db,
+            request=request,
             case_id=_parse_uuid(case_id),
             provider=provider,
             disposition=payload.disposition,

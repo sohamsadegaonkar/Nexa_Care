@@ -13,9 +13,11 @@ import re
 import uuid
 from datetime import datetime, timezone
 
+from fastapi import Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dependencies import enforce_current_clinical_capability
 from app.models.pipeline import ExtractionFailureQuarantineRecord, ExtractionJob
 from app.models.provider_context import ProviderContext
 from app.security.audit_context import AuditContext, AuditDomain
@@ -25,6 +27,7 @@ from app.security.erasure_registry import (
     _PatientErasedSignal,
     check_erasure_registry,
 )
+from app.security.provider_capabilities import ClinicalCapability
 from app.services.approved_access_capability import (
     ApprovedAccessStoreUnavailable,
     validate_live_document_processing_request,
@@ -194,6 +197,13 @@ async def _authorize_disposition(
         or job.document_id != case.source_document_id
         or str(job.authorization_provider_id) != provider.actor_uid
         or not job.consent_request_id
+        or job.status != "quarantined"
+        or job.retryable
+        or case.reason_code != RETRY_EXHAUSTED_REASON
+        or (
+            case.status == DISPOSED
+            and case.disposed_by_provider_id != provider.provider.provider_id
+        )
     ):
         raise FailureQuarantineError("FAILURE_QUARANTINE_ACCESS_DENIED")
     try:
@@ -227,6 +237,7 @@ async def apply_failure_quarantine_disposition(
     db: AsyncSession,
     *,
     case_id: uuid.UUID,
+    request: Request,
     provider: ProviderContext,
     disposition: str,
     expected_version: int,
@@ -239,34 +250,57 @@ async def apply_failure_quarantine_disposition(
         raise FailureQuarantineError("FAILURE_QUARANTINE_VERSION_CONFLICT")
     if _IDEMPOTENCY_RE.fullmatch(idempotency_key) is None:
         raise FailureQuarantineError("FAILURE_QUARANTINE_IDEMPOTENCY_KEY_INVALID")
-    case = (
+    row = (
         await db.execute(
-            select(ExtractionFailureQuarantineRecord)
-            .where(ExtractionFailureQuarantineRecord.id == case_id)
+            select(ExtractionJob, ExtractionFailureQuarantineRecord)
+            .join(
+                ExtractionFailureQuarantineRecord,
+                ExtractionFailureQuarantineRecord.job_id == ExtractionJob.id,
+            )
+            .where(
+                ExtractionFailureQuarantineRecord.id == case_id,
+                ExtractionFailureQuarantineRecord.tenant_id == provider.hospital_id,
+            )
+            .execution_options(populate_existing=True)
             .with_for_update()
         )
-    ).scalar_one_or_none()
-    if case is None:
+    ).one_or_none()
+    if row is None:
         raise FailureQuarantineError("FAILURE_QUARANTINE_NOT_FOUND")
+    job, case = row
+
+    # Admission may predate a lock wait. Use the locked transaction with a
+    # fresh identity map so cached affiliations cannot authorize a replay.
+    async with AsyncSession(
+        bind=await db.connection(), join_transaction_mode="rollback_only"
+    ) as auth_db:
+        provider = await enforce_current_clinical_capability(
+            request=request,
+            provider=provider,
+            db=auth_db,
+            capability=ClinicalCapability.DOCUMENTS_REVIEW,
+        )
+    await _authorize_disposition(db, job=job, case=case, provider=provider)
+
     request_hash = _request_hash(
         case_id=case_id, disposition=disposition, expected_version=expected_version
     )
     if case.disposition_idempotency_key == idempotency_key:
-        if case.disposition_request_hash == request_hash:
-            return case
-        raise FailureQuarantineError("FAILURE_QUARANTINE_IDEMPOTENCY_KEY_REUSED")
+        if case.disposition_request_hash != request_hash:
+            raise FailureQuarantineError("FAILURE_QUARANTINE_IDEMPOTENCY_KEY_REUSED")
+        if (
+            case.status != DISPOSED
+            or case.disposition != disposition
+            or case.version != expected_version + 1
+        ):
+            raise FailureQuarantineError("FAILURE_QUARANTINE_BINDING_MISMATCH")
+        return case
     if case.status == DISPOSED:
         raise FailureQuarantineError("FAILURE_QUARANTINE_ALREADY_DISPOSED")
     if case.status != ESCALATED:
         raise FailureQuarantineError("FAILURE_QUARANTINE_NOT_ESCALATED")
     if case.version != expected_version:
         raise FailureQuarantineError("FAILURE_QUARANTINE_VERSION_CONFLICT")
-    job = (
-        await db.execute(select(ExtractionJob).where(ExtractionJob.id == case.job_id))
-    ).scalar_one_or_none()
-    if job is None:
-        raise FailureQuarantineError("FAILURE_QUARANTINE_BINDING_MISMATCH")
-    await _authorize_disposition(db, job=job, case=case, provider=provider)
 
     now = datetime.now(timezone.utc)
     case.status = DISPOSED
