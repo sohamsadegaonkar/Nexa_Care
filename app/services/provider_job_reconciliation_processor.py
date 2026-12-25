@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from app.observability.safe_exceptions import log_safe_exception
 from app.services.provider_job_lifecycle import (
     ProviderJobLifecycleError,
+    LeaseLost,
     ProviderReconciliationClaim,
     ProviderReconciliationOutcome,
     apply_reconciliation_outcome,
@@ -46,6 +47,7 @@ async def run_provider_job_reconciliation_processor_forever(
     poll_interval_seconds: float = 2.0,
     batch_size: int = 25,
     shutdown_event: asyncio.Event | None = None,
+    drain_results: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """Claim in a short transaction, call outside it, then apply safely.
 
@@ -72,6 +74,7 @@ async def run_provider_job_reconciliation_processor_forever(
                     window_seconds=window_seconds,
                     interval_seconds=max(1, min(60, int(poll_interval_seconds))),
                     batch_size=batch_size,
+                    include_submitted=drain_results is not None,
                 )
                 await db.commit()
         except Exception as exc:  # noqa: BLE001 - worker survives bad cycles
@@ -89,6 +92,9 @@ async def run_provider_job_reconciliation_processor_forever(
             try:
                 try:
                     outcome = await _invoke_callback(reconcile_callback, claim)
+                except LeaseLost:
+                    # No visibility conclusion belongs to a superseded claim.
+                    continue
                 except Exception as exc:  # noqa: BLE001 - provider visibility loss
                     log_safe_exception(
                         logger,
@@ -143,6 +149,11 @@ async def run_provider_job_reconciliation_processor_forever(
                         "claimed_version": claim.claimed_version,
                     },
                 )
+        if drain_results is not None and not stop.is_set():
+            try:
+                await drain_results()
+            except Exception:
+                logger.warning("provider_result_drain_deferred")
         try:
             await asyncio.wait_for(stop.wait(), timeout=poll_interval_seconds)
         except asyncio.TimeoutError:

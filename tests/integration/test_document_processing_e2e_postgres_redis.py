@@ -1,7 +1,7 @@
 """Canonical disposable HTTP document-processing qualification.
 
 This is intentionally opt-in through the shared real PostgreSQL/Redis fixture.
-Only the deterministic provider seam is synthetic; upload, storage, routing,
+The OCR provider and scanner are synthetic. Upload, storage, routing,
 adjudication, clinical persistence, and audit boundaries remain production code.
 """
 
@@ -18,17 +18,20 @@ from pathlib import Path
 
 import httpx
 import pytest
+from tests.helpers.provider_source import SyntheticScanner, scanner_patch
 from pypdf import PdfWriter
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
-from app.core.dependencies import get_current_provider
+from app.core.dependencies import get_current_provider, get_scoped_session
+from app.services import provider_ingestion_worker as worker
 from app.main import app
 from app.models.patient_records import LabResult, TimelineEvent
 from app.models.pipeline import (
     DocumentStorage,
     ExtractionCandidateRecord,
+    ExtractionJob,
     ExtractionRoutingRecord,
 )
 from app.models.shards import NexaVault
@@ -118,9 +121,19 @@ async def _remove_commit_failure(
     await db.commit()
 
 
+@pytest.mark.parametrize(
+    "recover_dispatch,block_before_dispatch",
+    [
+        pytest.param(False, None, id="inline"),
+        pytest.param(True, None, id="worker-readback"),
+        pytest.param(True, "revoke", id="worker-revoked"),
+        pytest.param(True, "erase", id="worker-erased"),
+    ],
+)
 @pytest.mark.asyncio
+@scanner_patch()
 async def test_document_processing_http_to_human_adjudicated_clinical_record(
-    local_loop_services, monkeypatch
+    local_loop_services, monkeypatch, recover_dispatch, block_before_dispatch
 ):
     """Qualify one complete synthetic document from HTTP upload to clinical truth."""
 
@@ -175,6 +188,14 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
     async def db_override():
         async with factory() as db:
             yield db
+
+    if recover_dispatch:
+        async def lost_dispatch(job_id):
+            # Simulate process exit after acceptance but before the fast dispatch.
+            return None
+
+        monkeypatch.setattr("app.api.v2.pipeline_routes._run_extraction_job", lost_dispatch)
+        monkeypatch.setattr("app.services.consent_engine.get_consent_redis_client", lambda: redis)
 
     app.dependency_overrides[get_current_provider] = lambda: provider
     app.dependency_overrides[get_db_session] = db_override
@@ -243,6 +264,73 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
             job_id = uuid.UUID(upload_body["job_id"])
             assert upload_body["duplicate"] is False
 
+            if recover_dispatch:
+                assert provider_seam.calls == 0
+                # Isolate the worker from unrelated jobs in the shared CI database.
+                due = worker.due_jobs
+                monkeypatch.setattr(
+                    worker, "due_jobs", lambda: due().where(ExtractionJob.id == job_id)
+                )
+                if block_before_dispatch:
+                    files = list(Path(storage_root.name).rglob("*.bin"))
+                    assert len(files) == 1
+                    ciphertext = files[0].read_bytes()
+                    assert ciphertext and document_bytes not in ciphertext
+                    if block_before_dispatch == "revoke":
+                        await invalidate_request(request_id)
+                        expected = "DELEGATED_WORKFLOW_BINDING_INVALID"
+                    else:
+                        from app.security.erasure_registry import create_tombstone
+
+                        async with factory.begin() as writer:
+                            await create_tombstone(
+                                writer,
+                                patient_ref=str(patient_id),
+                                tenant_id=str(hospital_id),
+                                wrapping_key_type="patient",
+                            )
+                        expected = "DELEGATED_ERASURE_ACCESS_BLOCKED"
+                async with factory() as recovery_db:
+                    assert await worker.recover_one(recovery_db)
+                async with factory() as next_db:
+                    assert await next_db.scalar(worker.due_jobs()) is None
+                    if block_before_dispatch:
+                        job = await next_db.get(ExtractionJob, job_id)
+                        assert job.status == "quarantined" and not job.retryable
+                        assert job.error_code == expected and job.attempt_count == 0
+                        assert not await next_db.scalar(
+                            select(ExtractionCandidateRecord.id).where(
+                                ExtractionCandidateRecord.job_id == job_id
+                            )
+                        )
+                        assert not await next_db.scalar(
+                            select(LabResult.patient_id).where(
+                                LabResult.patient_id == patient_id
+                            )
+                        )
+                        assert (
+                            await next_db.scalar(
+                                text("""SELECT count(*) FROM public.audit_outbox
+                                    WHERE tenant_id=:tenant AND patient_id=:patient
+                                      AND event_type='DELEGATED_CLINICAL_TRUST_DENIED'
+                                      AND payload->>'target_id'=:job
+                                      AND payload->'metadata'->>'error_code'=:reason"""),
+                                dict(
+                                    tenant=str(hospital_id),
+                                    patient=str(patient_id),
+                                    job=str(job_id),
+                                    reason=expected,
+                                ),
+                            )
+                            == 1
+                        )
+                if block_before_dispatch:
+                    assert provider_seam.calls == 0
+                    assert files[0].read_bytes() == ciphertext
+                    await _drain_qualification_outbox(factory)
+                    return
+                assert provider_seam.calls == 1
+
             # BackgroundTasks executes the real orchestrator; poll only as a bounded
             # guard for alternate ASGI servers that schedule it after the response.
             status_body = None
@@ -300,6 +388,30 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
             # Source retrieval is authorized and returns exact production bytes.
             assert source.status_code == 200, source.text
             assert source.content == document_bytes
+
+            # Revoke the actual Redis capability between decoding and release.
+            class RevokingScanner(SyntheticScanner):
+                async def scan(self, data, *, content_hash, mime_type):
+                    clean = await super().scan(
+                        data, content_hash=content_hash, mime_type=mime_type
+                    )
+                    await invalidate_request(request_id)
+                    return clean
+
+            revoker = RevokingScanner()
+            with scanner_patch(revoker):
+                denied_source = await client.get(
+                    f"/api/v2/pipeline/jobs/{job_id}/document",
+                    headers={"X-Consent-Token": token},
+                )
+            assert revoker.calls == [document_bytes]
+            assert denied_source.status_code == 403
+            assert document_bytes not in denied_source.content
+            assert denied_source.json()["detail"]["error_code"] == (
+                "DOCUMENT_PROCESSING_ACCESS_REQUIRED"
+            )
+            token, _ = await issue_from_approved_request(request_data=request_data)
+            client.headers["X-Consent-Token"] = token
 
             legacy_commit = await client.post(
                 f"/api/v2/pipeline/jobs/{job_id}/commit",
@@ -387,6 +499,17 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
                     }
                 ],
             }
+            if recover_dispatch:
+                submission_body["fields"].append({
+                    "kind": "VITAL",
+                    "vital_type": "HEART_RATE",
+                    "reviewer_entered_value": 72.0,
+                    "normalized_value": 72.0,
+                    "unit": "beats/min",
+                    "effective_at": effective_at,
+                    "page_number": 0,
+                    "provenance_type": "HUMAN_TRANSCRIBED",
+                })
             submission = await client.post(
                 f"/api/v2/pipeline/adjudication-cases/{case_id}/submissions",
                 json=submission_body,
@@ -463,6 +586,18 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
             assert replay_commit.status_code == 200
             assert replay_commit.json()["provenance"] == "human_adjudicated"
 
+        # Simulate a restarted worker with no ORM state or pooled connections.
+        # A redelivered dispatch after publication cannot repeat extraction.
+        if recover_dispatch:
+            from app.services.pipeline_orchestrator import process_extraction_job
+
+            await factory.kw["bind"].dispose()
+            async with factory() as restarted:
+                assert not await worker.recover_one(restarted)
+                once = await process_extraction_job(str(job_id), restarted)
+                assert once["idempotent"] is True
+            assert provider_seam.calls == 1
+
         async with factory() as db:
             labs = (
                 (
@@ -489,8 +624,9 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
             assert labs[0].value == "7.2"
             assert labs[0].source == "human_adjudicated"
             assert labs[0].confidence is None
-            assert len(events) == 1
-            assert events[0].source == "human_adjudicated"
+            assert len(events) == (2 if recover_dispatch else 1)
+            assert all(e.source == "human_adjudicated" for e in events)
+            assert len({e.event_ref_id for e in events}) == len(events)
             outbox_rows = (
                 (
                     await db.execute(
@@ -531,15 +667,19 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
             )
             assert raw == document_bytes
 
+        if recover_dispatch:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver",
+                headers={**client_default_headers, "X-Consent-Token": token},
+            ) as reader:
+                await _check_combined_history(
+                    reader, redis, request_data, {str(e.event_ref_id) for e in events}, monkeypatch
+                )
+                assert provider_seam.calls == 1
+
         # Drain this run's durable audit records so the shared disposable
         # database remains clean for the next qualification invocation.
-        async with factory() as db:
-            for worker_attempt in range(4):
-                processed = await process_outbox_batch(
-                    db, worker_id=f"e2e-qualification-{worker_attempt}"
-                )
-                if processed["claimed"] == 0:
-                    break
+        await _drain_qualification_outbox(factory)
 
         files = [path for path in Path(storage_root.name).rglob("*") if path.is_file()]
         assert files
@@ -563,3 +703,81 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
         app.dependency_overrides.pop(get_db_session, None)
         storage_root.cleanup()
         reset_trusted_audit_scope(audit_token)
+
+
+async def _drain_qualification_outbox(factory):
+    async with factory() as db:
+        for worker_attempt in range(4):
+            processed = await process_outbox_batch(
+                db, worker_id=f"e2e-qualification-{worker_attempt}"
+            )
+            if processed["claimed"] == 0:
+                break
+
+
+async def _check_combined_history(client, redis, upload_grant, expected, monkeypatch):
+    """Read through HTTP with a separate routine capability and a scoped patient session."""
+    patient = upload_grant["patient_id"]
+    doctor_path = f"/api/v2/patient/{patient}"
+    own_path = "/api/v2/patient/me"
+    # The upload token is live but does not authorize clinical reads.
+    denied = await client.get(f"{doctor_path}/timeline")
+    assert denied.status_code == 403
+    read_id = str(uuid.uuid4())
+    read_key = f"consent_request:{read_id}"
+    grant = dict(upload_grant, request_id=read_id, purpose="treatment", scope="clinical")
+    await redis.set(read_key, json.dumps(grant), ex=600)
+    try:
+        token, _ = await issue_from_approved_request(request_data=grant)
+        client.headers["X-Consent-Token"] = token
+        wrong = await client.get(f"/api/v2/patient/{uuid.uuid4()}/timeline")
+        assert wrong.status_code == 403
+        summary = await client.get(f"{doctor_path}/summary")
+        assert summary.status_code == 200
+        assert summary.json()["pii"]["patient_name"] == "[REDACTED]"
+        await _read_both_pages(client, doctor_path, expected, doctor=True)
+        await invalidate_request(read_id)
+        revoked = await client.get(f"{doctor_path}/timeline")
+        assert revoked.status_code == 403
+        assert "HbA1c" not in revoked.text
+    finally:
+        await invalidate_request(read_id)
+        await redis.delete(read_key)
+
+    # No provider credentials on patient requests. Only the session issuer is
+    # substituted. The self-access gate, audit and database queries still run.
+    client.headers.clear()
+    with monkeypatch.context() as scoped:
+        scoped.setitem(app.dependency_overrides, get_scoped_session, lambda: patient)
+        await _read_both_pages(client, own_path, expected, doctor=False)
+        scoped.setitem(app.dependency_overrides, get_scoped_session, lambda: str(uuid.uuid4()))
+        unrelated = await client.get(f"{own_path}/timeline")
+        assert unrelated.status_code == 200
+        assert unrelated.json()["events"] == []
+
+
+async def _read_both_pages(client, path, expected, *, doctor):
+    events = []
+    cursor = None
+    for page in range(2):
+        headers = {}
+        params = {"limit": "1"}
+        if cursor:
+            if doctor:
+                headers["X-Page-Cursor"] = cursor
+            else:
+                params["cursor"] = cursor
+        response = await client.get(f"{path}/timeline", headers=headers, params=params)
+        assert response.status_code == 200
+        assert "no-store" in response.headers["cache-control"]
+        data = response.json()
+        [event] = data["events"]
+        assert event["source"] == "human_adjudicated"
+        assert event["confidence"] is None
+        assert event["record_id"] == (None if doctor else event["event_id"])
+        assert "storage_ref" not in response.text
+        events.append(event)
+        cursor = data["next_cursor"]
+        assert bool(cursor) == (page == 0)
+    assert {event["event_id"] for event in events} == expected
+    assert {event["event_type"] for event in events} == {"LAB_RESULT", "VITALS"}

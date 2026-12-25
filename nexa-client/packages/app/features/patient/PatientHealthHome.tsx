@@ -65,6 +65,9 @@ export default function PatientHealthHome() {
     void loadSummary()
   }, [loadSummary])
 
+  // Older servers also returned historical records under active_medications.
+  const history = summary?.medication_history ?? summary?.active_medications ?? []
+
   return (
     <YStack flex={1} backgroundColor="$background">
       {/* Top Banner */}
@@ -200,7 +203,7 @@ export default function PatientHealthHome() {
               Prescriptions
             </Text>
             <Paragraph color="$color10" size="$1">
-              Active medications
+              Medication history
             </Paragraph>
           </YStack>
 
@@ -266,7 +269,7 @@ export default function PatientHealthHome() {
           </YStack>
         ) : (
           <YStack gap="$4">
-            {/* Active Medications Summary Card */}
+            {/* Medication history */}
             <YStack
               backgroundColor="$backgroundHover"
               borderRadius="$4"
@@ -277,7 +280,7 @@ export default function PatientHealthHome() {
                 <XStack alignItems="center" gap="$2">
                   <Text fontSize={20}>💊</Text>
                   <Text color="$color" fontSize="$5" fontWeight="800">
-                    Active Medications
+                    Recent medication history
                   </Text>
                 </XStack>
                 <Button
@@ -285,15 +288,16 @@ export default function PatientHealthHome() {
                   chromeless
                   onPress={() => router.push('/patient/prescriptions')}
                   role="button"
-                  aria-label="View all active medications"
+                  aria-label="View medication history"
                 >
                   View All →
                 </Button>
               </XStack>
 
-              {summary && summary.active_medications.length > 0 ? (
+              <Paragraph color="$color11">Current medication use is unconfirmed.</Paragraph>
+              {history.length > 0 ? (
                 <YStack gap="$2">
-                  {summary.active_medications.map((m, idx) => (
+                  {history.map((m, idx) => (
                     <XStack
                       key={idx}
                       justifyContent="space-between"
@@ -302,10 +306,10 @@ export default function PatientHealthHome() {
                     >
                       <YStack>
                         <Text color="$color" fontSize="$3" fontWeight="700">
-                          {m.medication_name}
+                          {'name' in m ? m.name : m.medication_name}
                         </Text>
                         <Paragraph color="$color10" size="$2">
-                          {m.dosage} • {m.frequency}
+                          {'strength' in m ? m.strength : m.dosage} • {m.frequency}
                         </Paragraph>
                       </YStack>
                       <SourceBadge
@@ -316,7 +320,7 @@ export default function PatientHealthHome() {
                 </YStack>
               ) : (
                 <Paragraph color="$color10" size="$2" opacity={0.7}>
-                  No active medications recorded on file.
+                  {summary ? 'No medication history recorded.' : 'Medication history unavailable.'}
                 </Paragraph>
               )}
             </YStack>
@@ -346,7 +350,7 @@ export default function PatientHealthHome() {
                 </Button>
               </XStack>
 
-              {summary && summary.allergy_highlights.length > 0 ? (
+              {summary?.allergy_highlights?.length ? (
                 <YStack gap="$2">
                   {summary.allergy_highlights.map((a, idx) => (
                     <XStack
@@ -369,7 +373,9 @@ export default function PatientHealthHome() {
                 </YStack>
               ) : (
                 <Paragraph color="$color10" size="$2" opacity={0.7}>
-                  No recorded allergies on file.
+                  {Array.isArray(summary?.allergy_highlights)
+                    ? 'No recorded allergies on file.'
+                    : 'Allergy information unavailable.'}
                 </Paragraph>
               )}
             </YStack>

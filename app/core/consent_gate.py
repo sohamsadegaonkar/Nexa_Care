@@ -15,11 +15,14 @@ This eliminates the patient_id spoofing vector described in threat-model.md T-06
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
+from uuid import UUID
 from collections.abc import Callable
 from time import perf_counter
 from typing import Any
 
 from fastapi import Depends, Header, HTTPException, Request, status
+from fastapi.routing import APIRoute
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db_session
@@ -38,7 +41,9 @@ from app.services.approved_access_capability import (
     token_hash,
     validate as validate_approved_access,
 )
+from app.security.erasure_registry import ErasureRegistryUnavailable
 from app.services.clinical_access_session_store import validate_active_session
+from app.services.crypto_kms import EncryptionProvider, PatientDataErased
 from app.services.consent_engine import (
     ConsentCapability,
     ConsentEngineUnavailable,
@@ -50,12 +55,85 @@ logger = logging.getLogger("nexa_logger")
 require_role = deps_require_role
 
 
+async def require_record_access_active(
+    db: AsyncSession, patient_id: str, actor_uid: str
+) -> None:
+    """Typed rows can survive key retirement. Recheck even without decryption."""
+    try:
+        canonical = str(UUID(str(patient_id)))
+    except ValueError:
+        raise HTTPException(422, detail={"error_code": "INVALID_PATIENT_ID"}) from None
+    try:
+        await EncryptionProvider._check_erasure_registry(canonical, db)
+        return
+    except PatientDataErased:
+        code, reason = 410, "PATIENT_DATA_ERASED"
+    except ErasureRegistryUnavailable:
+        code, reason = 503, "PATIENT_DATA_UNAVAILABLE"
+
+    await append_audit_log_or_503(
+        audit_context=current_audit_context(AuditDomain.PATIENT_RECORD),
+        actor_uid=actor_uid,
+        event_type="PATIENT_RECORD_VIEW_FAILED",
+        target_id=canonical,
+        status=reason,
+    )
+    raise HTTPException(code, detail={"error_code": reason})
+
+
+@dataclass(frozen=True)
+class _PendingRead:
+    db: AsyncSession
+    patient_id: str
+    actor_uid: str
+    metadata: dict[str, Any]
+
+
+class RecordReadRoute(APIRoute):
+    """Finish read auditing after FastAPI renders the response, before ASGI sends it."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def audited(request: Request):
+            request.state.record_read = None
+            try:
+                response = await handler(request)
+                read = request.state.record_read
+                if read is not None and 200 <= response.status_code < 300:
+                    await require_record_access_active(
+                        read.db, read.patient_id, read.actor_uid
+                    )
+                    await append_audit_log_or_503(
+                        audit_context=current_audit_context(AuditDomain.CONSENT),
+                        actor_uid=read.actor_uid,
+                        event_type="PATIENT_RECORD_READ_SUCCESS",
+                        target_id=read.patient_id,
+                        status="SUCCESS",
+                        metadata={**read.metadata, "outcome": "RESPONSE_PREPARED"},
+                    )
+                return response
+            finally:
+                del request.state.record_read
+
+        return audited
+
+
+async def _start_read(request: Request, read: _PendingRead) -> None:
+    if not hasattr(request.state, "record_read"):
+        raise HTTPException(503, detail={"error_code": "READ_AUDIT_UNAVAILABLE"})
+    await require_record_access_active(read.db, read.patient_id, read.actor_uid)
+    request.state.record_read = read
+
+
 async def validate_consent_for_patient(
     patient_id: str | None,
     purpose: str,
     provider: ProviderContext,
     x_consent_token: str | None,
     db: AsyncSession | None = None,
+    *,
+    record_request: Request | None = None,
 ) -> ConsentCapability | ApprovedAccessCapability:
     """Validate consent for an explicitly provided patient_id.
 
@@ -195,14 +273,16 @@ async def validate_consent_for_patient(
         metadata=audit_metadata,
     )
 
-    await append_audit_log_or_503(
-        audit_context=current_audit_context(AuditDomain.CONSENT),
-        actor_uid=actor_uid,
-        event_type="PATIENT_RECORD_READ_SUCCESS",
-        target_id=target_id,
-        status="SUCCESS",
-        metadata={**audit_metadata, "outcome": "SUCCESS"},
-    )
+    # Direct policy checks and clinical appends have their own success events.
+    if record_request is not None:
+        if db is None:
+            raise HTTPException(503, detail={"error_code": "PATIENT_DATA_UNAVAILABLE"})
+        if record_request.method == "GET":
+            await _start_read(
+                record_request, _PendingRead(db, target_id, actor_uid, audit_metadata)
+            )
+        else:
+            await require_record_access_active(db, target_id, actor_uid)
 
     return capability
 
@@ -222,9 +302,10 @@ def require_consent(
             "id"
         )
         if not patient_id:
-            patient_id = request.query_params.get("patient_id")
-        if not patient_id:
+            # The inventory handler resolves its patient from this same header.
             patient_id = request.headers.get("X-Patient-Id")
+            if patient_id and request.query_params.get("patient_id") not in (None, patient_id):
+                raise HTTPException(403, detail={"error_code": "PATIENT_SCOPE_MISMATCH"})
         if not patient_id and request.method in ("POST", "PUT", "PATCH"):
             try:
                 body_json = await request.json()
@@ -242,17 +323,19 @@ def require_consent(
             provider=provider,
             x_consent_token=x_consent_token,
             db=db,
+            record_request=request,
         )
 
     return _consent_gate
 
 
-def require_self_patient_access() -> Callable[[Request, str], Any]:
+def require_self_patient_access() -> Callable[[Request, str, AsyncSession], Any]:
     """FastAPI dependency factory for patients accessing their own health records."""
 
     async def _self_access_gate(
         request: Request,
         session_patient_id: str = Depends(get_scoped_session),
+        db: AsyncSession = Depends(get_db_session),
     ) -> str:
         gate_started = perf_counter()
         target_id = request.path_params.get("patient_id") or request.path_params.get(
@@ -275,13 +358,9 @@ def require_self_patient_access() -> Callable[[Request, str], Any]:
             )
 
         try:
-            await append_audit_log_or_503(
-                audit_context=current_audit_context(AuditDomain.CONSENT),
-                actor_uid=str(session_patient_id),
-                event_type="PATIENT_RECORD_READ_SUCCESS",
-                target_id=str(session_patient_id),
-                status="SUCCESS",
-                metadata={"access_type": "self_access"},
+            patient = str(session_patient_id)
+            await _start_read(
+                request, _PendingRead(db, patient, patient, {"access_type": "self_access"})
             )
             return session_patient_id
         finally:

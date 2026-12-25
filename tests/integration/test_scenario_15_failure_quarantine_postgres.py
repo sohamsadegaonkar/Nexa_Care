@@ -9,7 +9,9 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 import pytest
+from tests.helpers.provider_source import PDF, PDF_HASH, scanner_patch
 import pytest_asyncio
+from fastapi import Request
 from redis.asyncio import Redis
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -132,7 +134,7 @@ class _AlwaysRetryableFailureProvider(DemoExtractionProvider):
     async def extract_bytes(
         self, document_bytes: bytes, *, mime_type: str, request_id: str
     ):
-        assert document_bytes == b"synthetic-scenario-15-document"
+        assert document_bytes == PDF
         assert mime_type == "application/pdf"
         assert request_id
         self.calls += 1
@@ -159,7 +161,19 @@ class _SyntheticDocumentStorage:
         assert storage_ref.startswith("scenario-15-")
         assert tenant_id
         assert patient_id
-        return b"synthetic-scenario-15-document"
+        return PDF
+
+
+def _review_request(headers: dict[str, str]) -> Request:
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "client": ("127.0.0.1", 12345),
+            "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
+        }
+    )
 
 
 def _reviewer(tenant_id: uuid.UUID) -> ProviderContext:
@@ -249,6 +263,7 @@ async def _attempt_snapshot(db, job_id: uuid.UUID) -> list[tuple[object, ...]]:
 
 
 @pytest.mark.asyncio
+@scanner_patch()
 async def test_scenario_15_retry_exhaustion_escalates_to_manual_disposition_without_clinical_commit(
     local_scenario_15_services, monkeypatch
 ):
@@ -280,14 +295,19 @@ async def test_scenario_15_retry_exhaustion_escalates_to_manual_disposition_with
     await redis.set(f"consent_request:{request_id}", json.dumps(request_data), ex=1200)
     await issue_from_approved_request(request_data=request_data)
 
+    monkeypatch.setattr(
+        "app.services.provider_auth_service.get_redis_client", lambda: redis
+    )
+    trust = None
     try:
         async with factory() as db:
-            await seed_qualification_provider_trust(
+            trust = await seed_qualification_provider_trust(
                 db,
                 provider_id=reviewer.provider.provider_id,
                 hospital_id=tenant_id,
                 facility_code=f"S15-{uuid.uuid4().hex[:10]}",
                 roles=["clinician", "clinical_reviewer"],
+                issue_session=True,
                 now=now,
             )
             await db.execute(
@@ -302,8 +322,8 @@ async def test_scenario_15_retry_exhaustion_escalates_to_manual_disposition_with
                     uploader_id="synthetic-uploader",
                     storage_ref=f"scenario-15-{document_id}",
                     content_type="application/pdf",
-                    size=32,
-                    content_hash=uuid.uuid4().hex * 2,
+                    size=len(PDF),
+                    content_hash=PDF_HASH,
                     original_filename=None,
                     upload_purpose="qualification",
                     consent_session_id=request_id,
@@ -357,6 +377,11 @@ async def test_scenario_15_retry_exhaustion_escalates_to_manual_disposition_with
                     assert counts["decisions"] == 0
                     assert counts["routing"] == 0
                     baseline = counts
+                    # A direct dispatch cannot bypass the durable retry schedule.
+                    early = await process_extraction_job(str(job_id), db)
+                    assert early["idempotent"] and provider.calls == attempt_number
+                    job.completed_at -= timedelta(minutes=10)
+                    await db.commit()
                     assert not await db.scalar(
                         select(func.count())
                         .select_from(ExtractionFailureQuarantineRecord)
@@ -481,6 +506,7 @@ async def test_scenario_15_retry_exhaustion_escalates_to_manual_disposition_with
             case = await apply_failure_quarantine_disposition(
                 db,
                 case_id=case.id,
+                request=_review_request(trust["headers"]),
                 provider=reviewer,
                 disposition="RETAIN_SOURCE_NO_CLINICAL_COMMIT",
                 expected_version=case.version,
@@ -542,4 +568,6 @@ async def test_scenario_15_retry_exhaustion_escalates_to_manual_disposition_with
         assert RUNTIME_AUTO_COMMIT_ENABLED is False
         assert RUNTIME_AUTO_COMMIT_APPROVED is False
     finally:
+        if trust is not None:
+            await redis.delete(f"provider_session:{trust['token']}")
         await invalidate_request(request_id)

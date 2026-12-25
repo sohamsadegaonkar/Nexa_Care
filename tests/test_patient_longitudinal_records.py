@@ -25,6 +25,7 @@ from app.core.dependencies import get_scoped_session
 from app.main import app
 from app.models.clinical_encounter import ClinicalEncounter
 from app.models.patient_records import DocumentReference, Medication, Vitals
+from app.models.patient_external_record_import import PatientExternalRecordImport
 
 
 # ---------------------------------------------------------------------------
@@ -366,7 +367,9 @@ def test_patient_me_prescriptions(client, override_patient_auth, patient_uuid):
     )
     mock_result = MagicMock()
     mock_result.scalars.return_value.all.return_value = [mock_med]
-    mock_db.execute.return_value = mock_result
+    no_docs = MagicMock()
+    no_docs.scalars.return_value.all.return_value = []
+    mock_db.execute.side_effect = [mock_result, no_docs]
 
     app.dependency_overrides[get_db_session] = lambda: mock_db
     try:
@@ -464,21 +467,16 @@ async def test_external_records_projected_into_longitudinal_timeline(patient_uui
         storage_ref="safe-storage-ref",
     )
 
-    # Empty for vitals, meds, labs, timeline_events, but returns docs
-    empty_result = MagicMock()
-    empty_result.scalars.return_value.all.return_value = []
-    doc_result = MagicMock()
-    doc_result.scalars.return_value.all.return_value = [lab_doc, rx_doc]
-
     def mock_execute(stmt):
-        # check if querying DocumentReference
-        s = str(stmt)
-        res = MagicMock()
-        if "document_references" in s:
-            res.scalars.return_value.all.return_value = [lab_doc, rx_doc]
+        entity = stmt.column_descriptions[0]["entity"]
+        result = MagicMock()
+        if entity is DocumentReference:
+            result.scalars.return_value.all.return_value = [lab_doc, rx_doc]
+        elif entity is PatientExternalRecordImport:
+            result.scalars.return_value.all.return_value = [lab_doc_id, rx_doc_id]
         else:
-            res.scalars.return_value.all.return_value = []
-        return res
+            result.scalars.return_value.all.return_value = []
+        return result
 
     mock_db.execute.side_effect = mock_execute
 
@@ -529,12 +527,14 @@ def test_prescriptions_includes_external_prescription_documents(
     )
 
     def mock_execute(stmt):
-        s = str(stmt)
+        entity = stmt.column_descriptions[0]["entity"]
         res = MagicMock()
-        if "patient_medications" in s:
+        if entity is Medication:
             res.scalars.return_value.all.return_value = [mock_med]
-        elif "document_references" in s:
+        elif entity is DocumentReference:
             res.scalars.return_value.all.return_value = [mock_doc]
+        elif entity is PatientExternalRecordImport:
+            res.scalars.return_value.all.return_value = [doc_id]
         else:
             res.scalars.return_value.all.return_value = []
         return res
@@ -572,7 +572,10 @@ def test_reports_filtering_by_document_type(
 
     def mock_execute(stmt):
         res = MagicMock()
-        res.scalars.return_value.all.return_value = [lab_doc]
+        entity = stmt.column_descriptions[0]["entity"]
+        res.scalars.return_value.all.return_value = (
+            [lab_doc.id] if entity is PatientExternalRecordImport else [lab_doc]
+        )
         return res
 
     mock_db.execute.side_effect = mock_execute
@@ -594,3 +597,40 @@ def test_reports_filtering_by_document_type(
     finally:
         app.dependency_overrides.pop(get_db_session, None)
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("ai_extracted", "ai_extracted"),
+        ("human_adjudicated", "human_adjudicated"),
+        ("patient_uploaded", "patient_import"),
+        ("manual", "clinician_recorded"),
+    ],
+)
+async def test_doctor_timeline_preserves_origin_despite_encounter(patient_uuid, source, expected):
+    encounter_id = uuid.uuid4()
+    vital = Vitals(
+        id=uuid.uuid4(), patient_id=patient_uuid, encounter_id=encounter_id,
+        type="HR", value="72", unit="bpm", recorded_at=datetime.now(timezone.utc),
+        source=source, confidence=0.91, risk_level="LOW_RISK", source_document_id=uuid.uuid4(),
+    )
+    vitals, encounters, markers = MagicMock(), MagicMock(), MagicMock()
+    vitals.scalars.return_value.all.return_value = [vital]
+    encounters.all.return_value = [(encounter_id, "Synthetic hospital")]
+    markers.scalars.return_value.all.return_value = []
+    db = AsyncMock()
+    db.execute.side_effect = [vitals, encounters, markers]
+
+    events, cursor = await _fetch_patient_longitudinal_timeline(
+        str(patient_uuid), db, category="vitals", provider_view=True
+    )
+
+    assert cursor is None
+    [event] = events
+    assert event["source"] == expected
+    assert "Imported by you" not in str(event)
+    assert event["review_status"] == ("Human reviewed" if source == "human_adjudicated" else None)
+    if source == "ai_extracted":
+        assert event["confidence"] == 0.91
+        assert "Clinician recorded" not in str(event)

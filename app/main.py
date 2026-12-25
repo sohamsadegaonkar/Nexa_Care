@@ -106,10 +106,14 @@ from app.services.document_storage import get_document_storage
 from app.services.failure_quarantine_processor import (
     run_failure_quarantine_processor_forever,
 )
+from app.services.provider_ingestion_worker import run_provider_ingestion
 from app.services.provider_job_reconciliation_processor import (
     run_provider_job_reconciliation_processor_forever,
 )
-from app.services.textract_async_runtime import make_textract_reconciliation_callback
+from app.services.textract_async_runtime import (
+    drain_provider_results,
+    make_textract_reconciliation_callback,
+)
 from app.services.textract_source_staging import TextractSourceStager, TextractStagingConfig
 
 # Deprecated test-patch seam; runtime code uses get_async_redis_client.
@@ -311,6 +315,12 @@ async def lifespan(application: FastAPI):
             await run_provider_job_reconciliation_processor_forever(
                 get_session_factory(),
                 reconcile_callback=callback,
+                drain_results=lambda: drain_provider_results(
+                    get_session_factory(),
+                    provider=provider,
+                    stager=stager,
+                    batch_size=extraction_config.reconciliation_batch_size,
+                ),
                 max_attempts=extraction_config.reconciliation_max_attempts,
                 window_seconds=extraction_config.reconciliation_window_seconds,
                 poll_interval_seconds=extraction_config.reconciliation_interval_seconds,
@@ -319,6 +329,11 @@ async def lifespan(application: FastAPI):
             )
 
         provider_worker_factory = provider_worker
+
+    ingestion_shutdown = asyncio.Event()
+
+    async def ingestion_worker() -> None:
+        await run_provider_ingestion(get_session_factory(), ingestion_shutdown)
 
     outbox_shutdown_event = asyncio.Event()
     failure_quarantine_shutdown_event = asyncio.Event()
@@ -359,6 +374,11 @@ async def lifespan(application: FastAPI):
             name="nexa-provider-reconciliation-supervisor",
         )
 
+    ingestion_task = asyncio.create_task(
+        _supervise_worker("provider_ingestion", ingestion_worker, ingestion_shutdown),
+        name="nexa-provider-ingestion-supervisor",
+    )
+    application.state.provider_ingestion_task = ingestion_task
     application.state.audit_outbox_task = outbox_task
     application.state.failure_quarantine_task = failure_quarantine_task
     application.state.provider_reconciliation_task = provider_reconciliation_task
@@ -367,6 +387,8 @@ async def lifespan(application: FastAPI):
     try:
         yield
     finally:
+        await _stop_worker("provider_ingestion", ingestion_task, ingestion_shutdown)
+        application.state.provider_ingestion_task = None
         await _stop_worker(
             "provider_reconciliation",
             provider_reconciliation_task,
@@ -636,6 +658,15 @@ async def _readiness_snapshot(*, detailed: bool, include_aws: bool) -> dict:
         _worker_status(provider_task) if provider_required else "disabled"
     )
     required_worker_states = [worker_details["audit_outbox"]]
+    if hasattr(app.state, "provider_ingestion_task"):
+        ingestion = _worker_status(app.state.provider_ingestion_task)
+        worker_details["provider_ingestion"] = (
+            "degraded"
+            if ingestion == "ok"
+            and get_worker_runtime_health("provider_ingestion")["degraded"]
+            else ingestion
+        )
+        required_worker_states.append(worker_details["provider_ingestion"])
     if production_like or getattr(app.state, "failure_quarantine_task", None) is not None:
         required_worker_states.append(worker_details["failure_quarantine"])
     if provider_required:

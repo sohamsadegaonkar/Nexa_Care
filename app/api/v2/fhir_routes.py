@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.consent_gate import require_record_access_active
 from app.core.database import get_db_session
 from app.core.dependencies import require_active_consent, require_clinical_capability
 from app.models.patient_records import Allergy, LabResult, Medication, Vitals
@@ -172,6 +173,7 @@ async def export_fhir_bundle(
     """Export current clinical history as a FHIR R4 Bundle."""
 
     patient_id_text = str(patient_id)
+    await require_record_access_active(db, patient_id_text, provider.actor_uid)
     clinical_records = await _fetch_clinical_records(patient_id_text, db)
     bundle = generate_fhir_bundle(patient_id_text, clinical_records)
     conformance = validate_fhir_r4_bundle(
@@ -183,6 +185,8 @@ async def export_fhir_bundle(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="FHIR export failed internal conformance validation.",
         )
+    response = FHIRBundleResponse.model_validate(bundle)
+    await require_record_access_active(db, patient_id_text, provider.actor_uid)
     exported_at = datetime.now(timezone.utc).isoformat()
 
     try:
@@ -214,4 +218,4 @@ async def export_fhir_bundle(
             detail="Audit ledger write failed; FHIR export aborted.",
         ) from exc
 
-    return FHIRBundleResponse.model_validate(bundle)
+    return response

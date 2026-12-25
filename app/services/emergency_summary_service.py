@@ -25,7 +25,6 @@ from app.models.patient_records import (
     Allergy,
     DocumentReference,
     LabResult,
-    Medication,
     TimelineEvent,
     Vitals,
 )
@@ -71,7 +70,7 @@ async def _build_allergies(patient_id: UUID, db: AsyncSession) -> dict[str, Json
         db,
         select(Allergy)
         .where(Allergy.patient_id == patient_id)
-        .order_by(Allergy.severity.desc()),
+        .order_by(Allergy.allergen, Allergy.id),
     )
     return {
         "category": ClinicalCategory.ALLERGIES.value,
@@ -86,25 +85,14 @@ async def _build_allergies(patient_id: UUID, db: AsyncSession) -> dict[str, Json
 async def _build_active_medications(
     patient_id: UUID, db: AsyncSession
 ) -> dict[str, JsonValue]:
-    rows = await _scalars_all(
-        db,
-        select(Medication)
-        .where(Medication.patient_id == patient_id)
-        .order_by(Medication.prescribed_at.desc()),
-    )
+    # This category authorizes confirmed current use only. Prescription
+    # history cannot establish it and must not be disclosed as a substitute.
     return {
         "category": ClinicalCategory.ACTIVE_MEDICATIONS.value,
-        "available": bool(rows),
-        "items": [
-            {
-                "name": r.name,
-                "strength": r.strength,
-                "frequency": r.frequency,
-                "prescribed_at": _to_json_value(r.prescribed_at),
-                **_provenance(r),
-            }
-            for r in rows
-        ],
+        "available": False,
+        "items": [],
+        "verification_state": "unknown",
+        "caveat": "Current medication use has not been confirmed.",
     }
 
 

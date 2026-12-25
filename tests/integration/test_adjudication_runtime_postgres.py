@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from tests.helpers.provider_source import PDF, PDF_HASH, scanner_patch
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -103,8 +104,8 @@ async def _case(factory):
                 uploader_id=provider.actor_uid,
                 storage_ref=f"qualification-{uuid.uuid4().hex}",
                 content_type="application/pdf",
-                size=16,
-                content_hash=uuid.uuid4().hex * 2,
+                size=len(PDF),
+                content_hash=PDF_HASH,
                 original_filename=None,
                 upload_purpose="qualification",
                 consent_session_id=str(uuid.uuid4()),
@@ -574,6 +575,7 @@ async def _expect_code(awaitable, code):
 
 
 @pytest.mark.asyncio
+@scanner_patch()
 async def test_source_recovery_consent_erasure_and_audit_privacy():
     engine = create_async_engine(_url())
     factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -610,9 +612,7 @@ async def test_source_recovery_consent_erasure_and_audit_privacy():
             ).scalar_one()
             assert case.version == 3
             current = case.review_session_id
-            storage = SimpleNamespace(
-                get_document_bytes=AsyncMock(return_value=b"qualification-source")
-            )
+            storage = SimpleNamespace(get_document_bytes=AsyncMock(return_value=PDF))
             with (
                 patch("app.services.adjudication._live_access", AsyncMock()),
                 patch(
@@ -623,6 +623,7 @@ async def test_source_recovery_consent_erasure_and_audit_privacy():
                 await _expect_code(
                     read_source_document(
                         db,
+                        reauthenticate=AsyncMock(return_value=provider),
                         case_id=case_id,
                         provider=provider,
                         review_session_id=old_session,
@@ -631,11 +632,12 @@ async def test_source_recovery_consent_erasure_and_audit_privacy():
                 )
                 content, kind = await read_source_document(
                     db,
+                    reauthenticate=AsyncMock(return_value=provider),
                     case_id=case_id,
                     provider=provider,
                     review_session_id=current,
                 )
-                assert content == b"qualification-source"
+                assert content == PDF
                 assert kind == "application/pdf"
             job = (
                 await db.execute(
@@ -718,4 +720,63 @@ async def test_source_recovery_consent_erasure_and_audit_privacy():
                     {"patient": str(patient)},
                 )
                 await db.commit()
+        await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "failure", ["malicious", "unavailable", "mismatch", "changed", "revoked"]
+)
+async def test_review_source_revalidates_before_disclosure(failure):
+    from app.security.patient_source_malware_scanner import MalwareScanOutcome
+    from tests.helpers.provider_source import SyntheticScanner, synthetic_pdf
+
+    engine = create_async_engine(_url())
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    patient = None
+    try:
+        provider, patient, case_id, session = await _case(factory)
+        scanner = SyntheticScanner(mismatch=failure == "mismatch")
+        if failure in {"unavailable", "malicious"}:
+            scanner.outcome = MalwareScanOutcome[failure.upper()]
+        storage = AsyncMock()
+        storage.get_document_bytes.return_value = (
+            synthetic_pdf("other") if failure == "changed" else PDF
+        )
+        access = AsyncMock(
+            side_effect=[None, AdjudicationError("ADJUDICATION_CONSENT_INACTIVE")]
+        )
+        with (
+            scanner_patch(scanner),
+            patch(
+                "app.services.adjudication.get_document_storage", return_value=storage
+            ),
+            patch("app.services.adjudication._live_access", access),
+            patch(
+                "app.services.adjudication.enqueue_audit_event", AsyncMock()
+            ) as audit,
+        ):
+            async with factory() as db:
+                await _expect_code(
+                    read_source_document(
+                        db,
+                        case_id=case_id,
+                        provider=provider,
+                        review_session_id=session,
+                        reauthenticate=AsyncMock(return_value=provider),
+                    ),
+                    "ADJUDICATION_CONSENT_INACTIVE"
+                    if failure == "revoked"
+                    else "ADJUDICATION_SOURCE_UNAVAILABLE"
+                    if failure in {"unavailable", "mismatch"}
+                    else "ADJUDICATION_SOURCE_UNSAFE",
+                )
+            assert access.await_count == (2 if failure == "revoked" else 1)
+            audit.assert_not_awaited()
+    finally:
+        if patient is not None:
+            async with factory.begin() as db:
+                await db.execute(
+                    text("DELETE FROM public.audit_outbox WHERE patient_id = :patient"),
+                    {"patient": str(patient)},
+                )
         await engine.dispose()

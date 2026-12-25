@@ -9,6 +9,7 @@ import importlib
 import os
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,6 +22,9 @@ from app.core.config import (
 )
 
 
+ReserveWrite = Callable[[str, str], Awaitable[None]]
+
+
 @dataclass(frozen=True)
 class StoredDocument:
     storage_ref: str
@@ -28,6 +32,12 @@ class StoredDocument:
     size: int
     mime_type: str
     object_key: str
+    version_id: str | None = None
+    etag: str | None = None
+
+
+def local_generation(stat: os.stat_result) -> str:
+    return f"{stat.st_dev}:{stat.st_ino}:{stat.st_ctime_ns}"
 
 
 class DocumentStorageError(RuntimeError):
@@ -37,7 +47,13 @@ class DocumentStorageError(RuntimeError):
 class DocumentStorage(ABC):
     @abstractmethod
     async def put_document(
-        self, data: bytes, *, tenant_id: str, patient_id: str, mime_type: str
+        self,
+        data: bytes,
+        *,
+        tenant_id: str,
+        patient_id: str,
+        mime_type: str,
+        reserve: ReserveWrite | None = None,
     ) -> StoredDocument: ...
 
     @abstractmethod
@@ -111,29 +127,48 @@ class LocalEncryptedDocumentStorage(DocumentStorage):
         return candidate
 
     async def _write_encrypted(
-        self, data: bytes, *, object_key: str, aad: bytes, mime_type: str
+        self,
+        data: bytes,
+        *,
+        object_key: str,
+        aad: bytes,
+        mime_type: str,
+        reserve: ReserveWrite | None = None,
     ) -> StoredDocument:
         content_hash = hashlib.sha256(data).hexdigest()
         nonce = os.urandom(12)
         encrypted = nonce + AESGCM(self.key).encrypt(nonce, data, aad)
         path = self._path(object_key)
+        if reserve is not None:
+            await reserve(object_key, hashlib.sha256(encrypted).hexdigest())
 
-        def write() -> None:
+        def write() -> str | None:
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("xb") as handle:
                 handle.write(encrypted)
+                if reserve is not None:
+                    handle.flush()
+                    return local_generation(os.fstat(handle.fileno()))
+                return None
 
-        await asyncio.to_thread(write)
+        version = await asyncio.to_thread(write)
         return StoredDocument(
             f"local+encrypted://{object_key}",
             content_hash,
             len(data),
             mime_type,
             object_key,
+            version_id=version,
         )
 
     async def put_document(
-        self, data: bytes, *, tenant_id: str, patient_id: str, mime_type: str
+        self,
+        data: bytes,
+        *,
+        tenant_id: str,
+        patient_id: str,
+        mime_type: str,
+        reserve: ReserveWrite | None = None,
     ) -> StoredDocument:
         object_key = f"{tenant_id}/{patient_id}/{uuid.uuid4().hex}.bin"
         return await self._write_encrypted(
@@ -141,6 +176,7 @@ class LocalEncryptedDocumentStorage(DocumentStorage):
             object_key=object_key,
             aad=_aad(tenant_id, patient_id, object_key),
             mime_type=mime_type,
+            reserve=reserve,
         )
 
     async def put_patient_document(
@@ -237,12 +273,26 @@ class S3EncryptedDocumentStorage(DocumentStorage):
         self.key = _key_bytes(config.encryption_key)
 
     async def _put_s3(
-        self, data: bytes, *, object_key: str, aad: bytes, mime_type: str
+        self,
+        data: bytes,
+        *,
+        object_key: str,
+        aad: bytes,
+        mime_type: str,
+        reserve: ReserveWrite | None = None,
     ) -> StoredDocument:
         digest = hashlib.sha256(data).hexdigest()
         nonce = os.urandom(12)
         body = nonce + AESGCM(self.key).encrypt(nonce, data, aad)
-        await asyncio.to_thread(
+        conditions = {}
+        if reserve is not None:
+            checksum = hashlib.sha256(body)
+            await reserve(object_key, checksum.hexdigest())
+            conditions = {
+                "IfNoneMatch": "*",
+                "ChecksumSHA256": base64.b64encode(checksum.digest()).decode(),
+            }
+        response = await asyncio.to_thread(
             self.client.put_object,
             Bucket=self.bucket,
             Key=object_key,
@@ -251,13 +301,26 @@ class S3EncryptedDocumentStorage(DocumentStorage):
             ServerSideEncryption="aws:kms",
             SSEKMSKeyId=self.kms_key_id,
             Metadata={"sha256": digest, "source-mime": mime_type},
+            **conditions,
         )
         return StoredDocument(
-            f"s3://{self.bucket}/{object_key}", digest, len(data), mime_type, object_key
+            f"s3://{self.bucket}/{object_key}",
+            digest,
+            len(data),
+            mime_type,
+            object_key,
+            version_id=(response or {}).get("VersionId"),
+            etag=(response or {}).get("ETag"),
         )
 
     async def put_document(
-        self, data: bytes, *, tenant_id: str, patient_id: str, mime_type: str
+        self,
+        data: bytes,
+        *,
+        tenant_id: str,
+        patient_id: str,
+        mime_type: str,
+        reserve: ReserveWrite | None = None,
     ) -> StoredDocument:
         object_key = f"{tenant_id}/{patient_id}/{uuid.uuid4().hex}.bin"
         return await self._put_s3(
@@ -265,6 +328,7 @@ class S3EncryptedDocumentStorage(DocumentStorage):
             object_key=object_key,
             aad=_aad(tenant_id, patient_id, object_key),
             mime_type=mime_type,
+            reserve=reserve,
         )
 
     async def put_patient_document(
@@ -323,8 +387,9 @@ class S3EncryptedDocumentStorage(DocumentStorage):
     async def delete_document(
         self, storage_ref: str, *, tenant_id: str, patient_id: str
     ) -> None:
-        key = self._object_key(storage_ref, tenant_id, patient_id)
-        await asyncio.to_thread(self.client.delete_object, Bucket=self.bucket, Key=key)
+        self._object_key(storage_ref, tenant_id, patient_id)
+        # Only provider archive recovery has the receipt and audited version.
+        raise DocumentStorageError("Provider deletion requires archive recovery")
 
     async def delete_patient_document(
         self, storage_ref: str, *, patient_id: str

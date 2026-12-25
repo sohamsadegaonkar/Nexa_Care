@@ -52,7 +52,8 @@ jobs:
 
   postgres:
     name: PostgreSQL Qualification (Partition B)
-    runs-on: ubuntu-latest
+    # Noble supplies PostgreSQL 16 clients matching the disposable server.
+    runs-on: ubuntu-24.04
 
     services:
       postgres:
@@ -77,8 +78,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr poppler-utils
+      - name: Install system dependencies and matching restore tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr poppler-utils postgresql-client-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+
+      - name: Verify PostgreSQL 16 client tools
+        run: |
+          pg_dump --version | grep -E 'PostgreSQL\) 16\.'
+          pg_restore --version | grep -E 'PostgreSQL\) 16\.'
 
       - name: Install Python dependencies
         run: |

@@ -19,7 +19,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dek_store import PatientDEKStore
 from app.models.patient_policy import PatientPolicy
-from app.observability.audit_ledger import read_patient_access_history_events
+from app.observability.audit_ledger import (
+    append_audit_log,
+    read_audit_events,
+    read_patient_access_history_events,
+)
+from app.security.audit_context import AuditContext, AuditDomain
 from app.services.crypto_kms import get_encryption_provider
 from app.services.policy_service import PolicyService
 
@@ -417,6 +422,65 @@ async def test_access_history_query_completes_promptly_on_real_postgres(
 
     assert rows == []
     assert elapsed < 1.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "recovery_event", ["PROVIDER_OBJECT_RECOVERY", "PROVIDER_OBJECT_RECOVERY_REQUESTED"]
+)
+async def test_object_recovery_is_tenant_scoped_and_excluded_before_pagination(
+    postgres_engine, monkeypatch, recovery_event
+):
+    url = postgres_engine.url
+    if (
+        url.host not in {"localhost", "127.0.0.1", "::1"}
+        or not (url.database or "").startswith("nexa_qual_")
+        or url.query
+        or os.getenv("NEXA_ALLOW_DISPOSABLE_TEST_DB") != "1"
+    ):
+        pytest.fail("Expected an explicitly disposable local qualification database")
+    monkeypatch.setattr(
+        "app.observability.audit_ledger.get_async_engine", lambda: postgres_engine
+    )
+    scope = AuditContext.for_tenant(
+        tenant_id=str(uuid.uuid4()), domain=AuditDomain.PIPELINE
+    )
+    other = AuditContext.for_tenant(
+        tenant_id=str(uuid.uuid4()), domain=AuditDomain.PIPELINE
+    )
+    target = str(uuid.uuid4())
+    # Give both events the same synthetic patient target to exercise the
+    # visibility filter even when the recovery row matches the resource.
+    assert await append_audit_log(
+        audit_context=scope,
+        actor_uid=str(uuid.uuid4()),
+        event_type="PATIENT_RECORD_READ_SUCCESS",
+        target_id=target,
+        status="SUCCESS",
+    )
+    worker = str(uuid.uuid4())
+    recovery_key = str(uuid.uuid4())
+    for _ in range(2):
+        assert await append_audit_log(
+            audit_context=scope,
+            actor_uid=worker,
+            event_type=recovery_event,
+            target_id=target,
+            status="SUCCESS",
+            idempotency_key=recovery_key,
+        )
+
+    events = await read_audit_events(target, audit_context=scope)
+    assert [row["event_type"] for row in events] == [
+        recovery_event,
+        "PATIENT_RECORD_READ_SUCCESS",
+    ]
+    assert events[0]["previous_hash"] == events[1]["record_hash"]
+    assert await read_audit_events(target, audit_context=other) == []
+
+    async with AsyncSession(postgres_engine) as session:
+        visible = await read_patient_access_history_events(session, target, limit=1)
+    assert [row["audit_id"] for row in visible] == [events[1]["audit_id"]]
 
 
 @pytest.mark.asyncio

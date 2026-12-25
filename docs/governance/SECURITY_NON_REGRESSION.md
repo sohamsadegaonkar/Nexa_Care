@@ -945,6 +945,22 @@ rg -n "logger\.exception|exc_info=True" app tests
 
 Search hits require review; their existence is not automatically a defect. A green mock suite is not PostgreSQL, Redis, KMS, object-storage, or device proof.
 
+### Provider object recovery audit visibility (25 December 2026)
+
+`PROVIDER_OBJECT_RECOVERY` records an internal storage operation under
+SEC-006, SEC-007, SEC-013 and SEC-021. Use a trusted audit scope and a
+stable idempotency key per recovery transition. Keep patient content, raw
+object keys, signed URLs and credentials out of the event. Registration
+grants no authority to delete objects or change retention.
+
+Even a successful recovery is excluded from patient access history before
+pagination and before provider identity lookup. A separate successful
+provider read must remain visible under the existing transparency rules.
+Keep the event in `tests/test_audit_event_coverage.py`. Check both the API
+filter in `tests/test_access_history.py` and the scoped ledger, replay and
+one-entry page in `tests/integration/test_runtime_postgres.py` when changing
+recovery or access history.
+
 ## 6. How to add or update a security finding
 
 1. Assign the next `SEC-###`.
@@ -999,6 +1015,144 @@ Review this register every 90 days and whenever a security defect, invariant, en
 - Cross-references: [decisions](../../tools/orchestrator_gateway/DECISIONS.md),
   [deployment and limitations](../../tools/orchestrator_gateway/README.md),
   [validation report](../../tools/orchestrator_gateway/VALIDATION.md).
+
+## Allergy completeness and medication history (23 December 2026)
+
+Apply SEC-002, SEC-005, SEC-015 and SEC-021 to both summary readers. Return all authorized allergy observations, including repeated labels. A missing category, an unavailable read and an empty record have different meanings. None establishes absence of allergies.
+
+The legacy medication table records history without current-use evidence. Preserve historical records for authorized routine readers and mark use unknown. Never infer active use from a date, source or review flag. An active-only emergency category cannot substitute history. Require explicit clinical review before enabling any future current-use source or real-patient rollout.
+
+Validate cross-patient isolation, boundary counts above 10 and 20, empty history, older client payloads and category-restricted emergency reads on synthetic data. This correction changes no consent grants or prescribing authority.
+
+## SEC-054 — Provider object recovery and OCR dispatch integrity
+
+**Status and ownership.** Local implementation under review as of 2026-12-25.
+Nexa Care engineering leadership owns this control. N2 implemented the provider
+changes. Independent review, security-owner review and live validation remain
+pending. This finding remains open.
+
+A lost write, commit or delete acknowledgement can strand encrypted sources or
+cause deletion of accepted evidence. Repeating an uncertain OCR submission can
+process the same source twice. A recovery record associated with a patient can
+expose operational activity as clinical access.
+
+- Reserve a server-generated write identity and ciphertext digest before archive
+  upload. Persist the exact generation before cleanup. Require an exact match
+  to the locked receipt’s canonical identifiers and pending state. Exclude
+  concurrent acceptance, check document and job references, retention, holds and
+  erasure, and verify storage identity and content. Keep uncertain objects. Never
+  delete by key alone or infer ownership from a prefix. Immediate rollback cleanup
+  requires a confirmed write and the same checks. Background recovery waits one
+  hour for archive receipts and 15 minutes for eligible terminal staging attempts.
+  Support dry runs and rotate blocked entries in bounded cleanup batches.
+- Record `PROVIDER_OBJECT_RECOVERY` only in the operational pipeline audit chain.
+  Use the persisted, server-authenticated hospital as tenant and hospital, a
+  system actor, an opaque non-patient target and a fixed operation/action pair.
+  Exclude patient identifiers, clinical data, filenames, storage locations,
+  secrets and OCR content. Never project recovery into patient access history.
+  Before physical deletion, independently commit a
+  `PROVIDER_OBJECT_RECOVERY_REQUESTED` outbox entry with status `STARTED`.
+  Apply the same trusted scope, opaque target, minimum metadata and internal-only
+  visibility to this request. It records intent and makes no claim of deletion.
+  Verify and lock the committed request and the transactional completion entry
+  before deleting. Missing, conflicting or dead-lettered evidence blocks cleanup.
+  Only commit `PROVIDER_OBJECT_RECOVERY` success with the receipt transition.
+  A retry must converge on one event of each kind per receipt and action,
+  including after a lost delete, database or ledger acknowledgement.
+- Persist dispatch identity before remote OCR. Quarantine ambiguous synchronous
+  outcomes for reconciliation. Never restart them on lease expiry. For optional
+  asynchronous processing, reuse the bound token and source within the permitted
+  window. A missing or invalid start acknowledgement cannot establish rejection.
+  Keep the staged version until reconciliation resolves the remote outcome or
+  places it on hold for manual review. Fence polling, retrieval and handoff to the
+  owning parent. Recheck source integrity, current authority, consent, erasure
+  and lease ownership at protected operations. Keep asynchronous multipage OCR
+  off by default and clinical auto-commit disabled.
+
+**Round 1 acceptance criteria, 25 December 2026.** These are review gates.
+The new storage and reconciliation changes require independent verification.
+
+- Bind a delete to the exact owned generation. A changed generation, unresolved
+  hold, unknown retention state or failed precondition leaves the object alone.
+  Expiry alone grants no deletion authority. A missing acknowledgement requires
+  a fresh check of that generation before reporting completion. Test the native
+  Windows path as well as versioned S3 and conditional Azure operations.
+- Persist the dispatch binding before external synchronous OCR. Bind the
+  tenant, case or job, source, provider and attempt without storing source
+  bytes, OCR text, credentials or raw provider evidence in the dispatch ledger.
+  Leave legacy cases with incomplete bindings in quarantine. A timeout,
+  elapsed lease or expired idempotency record never proves non-submission.
+- Recheck clinical review authority, request scope, live consent, erasure and
+  record ownership before returning a decision, including on idempotent replay.
+  Bind the decision to the reviewing actor, exact attempt and current version.
+  Require independently confirmed provider evidence. Persist one decision and
+  its scoped audit atomically. Both confirmed outcomes remain quarantined.
+  Reconciliation cannot authorize a new submission or clinical publication.
+- Separate the review deadline, retry window and storage retention schedule.
+  Review dispatch records alongside erasure, legal holds and backup recovery.
+  A missing or expired binding must leave processing blocked. Do not introduce
+  an automatic purge or indefinite retention policy through this change.
+  Before rollout document the minimum retained fields, approved retention
+  schedule, erasure treatment and evidence of safe expiry and restore.
+
+**Blocked dispatch recovery (PR #120).** A rolled-back claim cannot count as
+progress. The worker advances past its creation time and job ID in the existing
+queue order, allowing other eligible rows to proceed. After a 60-second
+cooldown, return to the oldest due row on progress or at the end of the scan.
+The cursor is per worker and may reset on restart. It confers no authority.
+Never renew the lease, modify the original dispatch binding, retry OCR or
+bypass the audit requirement to resolve a conflict. Verify a persistent
+dead letter, a second due job and subsequent audit repair in
+`tests/integration/test_provider_ocr_reconciliation.py`.
+
+**Replay and retention evidence.** Both `failure_quarantine.py` and
+`provider_ocr_reconciliation.py` must check current scope, consent, erasure and
+original reviewer before returning a previous decision. Verify the matching
+outbox event, including the chain partition and full payload, on decision and
+replay. An ignored insert conflict cannot establish a durable audit.
+For an unconfirmed start retain the dispatch fence if the failure audit cannot
+be verified. A dispatch past its explicit expiry must not produce a review
+handle or authorize a decision or replay. Neither absence nor expiry permits
+another submission. See the [dispatch retention review](../runbooks/PROVIDER_RETENTION_AND_SYNC_OCR.md)
+and `tests/integration/test_failure_quarantine_replay.py`,
+`tests/integration/test_provider_ocr_reconciliation.py` and
+`tests/test_quarantine_audit_integrity.py`.
+
+**Independent review against #116 and #119, 25 December 2026.**
+The comparison from `7c541d4` to `bc3ca48` includes `7d82bcf`. A synthetic
+revoked grant reproduced the old early return on the latter commit. The
+corrected route denied the same replay before returning the stored decision.
+Use the following regression gates for the combined candidate.
+
+| Controls | Boundary and evidence |
+| --- | --- |
+| SEC-002, SEC-017, SEC-023, SEC-041, REG-C01 | The authenticated hospital scopes the locked job and case. Refresh the reviewer session and affiliation after waits. Validate the original actor, current operation, patient, consent and erasure before returning metadata or an idempotency conflict. Exercise the real lock waits in `test_failure_quarantine_replay.py`. No contact mutation is in scope. |
+| SEC-006, SEC-007, SEC-008, SEC-009, REG-C02 | Verify outbox contents, tenant partition and delivery state under lock. Check one disposition on replay. Verify both recovery event types stay outside patient history before pagination, and check predecessor links and tenant isolation in `test_runtime_postgres.py`. A staged row alone cannot prove delivery. |
+| SEC-011, SEC-013, SEC-054, REG-C05 | Reject uncertain generations and holds. Bind Windows receipts to the open handle and check file identity again after closing it. Keep the archive directory private to the service. Use `test_provider_local_archive_roundtrip.py`, `test_provider_retention.py` and `test_provider_recovery.py`. Retain only scoped operational evidence. Restrict access to linkable dispatch metadata. |
+| SEC-026, SEC-027, REG-C03 | A provider attestation cannot supply clinical content. Test a single remote invocation, lost acknowledgements, audit rollback and held terminal outcomes in `test_provider_ocr_reconciliation.py`. Exercise human publication and restarted worker readback in `test_document_processing_e2e_postgres_redis.py`. |
+
+The Windows probe removed 97 of 100 unchanged ciphertexts on the published
+revision and 100 of 100 after the local correction. Both kept all 100
+replacements. This check uses synthetic files and does not certify atomic
+unlink against an external writer. Offline SDK transports do not establish
+live retention, version visibility or KMS destruction. Keep independent
+provider confirmation, retention schedules, restored-copy handling, capacity
+and live controls open for qualification. No regulatory status changes here.
+
+**Enforcement and evidence.** See `app/services/provider_object_receipts.py`,
+`provider_archive_recovery.py`, `textract_source_staging.py`, `provider_ingestion_worker.py`,
+`pipeline_orchestrator.py` and `textract_async_runtime.py`. Adversarial tests in
+`tests/integration/test_provider_recovery.py` and `test_provider_ingestion_reliability.py`
+cover crashes, version changes, revoked access, competing workers, failed audits,
+cleanup and replay. `tests/test_audit_event_coverage.py` registers the event.
+PostgreSQL projection tests and `tests/test_access_history.py` protect the
+clinical history boundary. Synthetic evidence does not qualify live storage,
+OCR, erasure or retention controls.
+
+This change adds no clinical permission, disclosure, retention policy or schema
+migration. Related controls include SEC-002, SEC-006, SEC-008, SEC-009, SEC-011,
+SEC-013, SEC-021, SEC-023, SEC-025–027, SEC-037–039, SEC-041 and
+[REG-C01, REG-C02, REG-C03 and REG-C05](INDIA_REGULATORY_BASELINE.md).
 
 ## Clinician record-viewer truth-in-evidence follow-up (14 November 2026)
 
@@ -1100,3 +1254,52 @@ and incomplete evidence preserves existing review/quarantine gates. No
 clinically verified or auto-committed claims. No production activation or
 reprocessing of identity quarantine. Provider benchmark and privacy/clinical
 review outstanding; current consent and identity policy unchanged.
+
+## Clinical read completion and erasure checks (25 December 2026)
+
+SEC-002, SEC-005, SEC-006, SEC-011, SEC-013 and SEC-021 apply to retained
+typed records as well as encrypted values. After existing authorization,
+check the canonical patient reference in the erasure registry before
+reading and again at response preparation. Registry errors block release.
+A request to append a clinical record must also pass the entry check.
+The document inventory must authorize the same patient header it queries.
+
+A provider consent check records an attempt. Only a prepared read can
+produce PATIENT_RECORD_READ_SUCCESS. Self reads remain excluded from
+provider history. Policy checks and clinical writes have their own events.
+Emergency and FHIR results require validated response models and durable
+audit before return. Success describes preparation, never network delivery.
+Erasure requests must not copy free-text reasons into the ledger. Missing
+tombstone evidence cannot produce a successful completion audit.
+
+Validate with synthetic signed consent, retained observations, a second
+transaction blocking a read in progress, registry and audit failures and
+real disposable PostgreSQL and Redis. No changes to retention, destruction
+authority, emergency categories, consent grants, evidence disclosure or
+deployment. A final check cannot revoke bytes already released. Deployment,
+backup restore and cloud key destruction require independent qualification.
+
+Confirm the access block before deleting patient-self source objects. A missing
+or pending block requires operator action. Report cleanup and lifecycle state
+separately. Destruction of a live key alone cannot establish historical backup
+irrecoverability. The erasure API must leave that flag false without independent
+evidence covering backups and restoration.
+
+A clinician document inventory response of HTTP 410 is terminal, like 401 or
+403. Clear prior rows, pagination state, the in-memory grant, summary and
+timeline immediately, even when an older page fails. A transient 503 remains
+retryable. Verify both paths with synthetic pagination in
+`PatientRecordViewerScreen.test.tsx`.
+
+## Local pooling and isolated restore qualification (25 December 2026)
+
+For SEC-006, SEC-007 and SEC-054, reuse a local PostgreSQL session only after
+transaction rollback and a successful session reset. Discard failed connections.
+Exhaustion must never authorize deletion without an independent durable audit
+request. Keep hosted pooling disabled pending separate capacity and isolation review.
+
+Keep restored data disconnected from readers and workers until a trusted current
+erasure registry and independently verified audit checkpoints are reconciled.
+A consistent but older chain is insufficient. Missing evidence, restored patient
+keys for blocked patients, and unverified history keep the restore on hold.
+See the [synthetic drill](../runbooks/ROUND1_POOL_RESTORE.md) for scope and limits.

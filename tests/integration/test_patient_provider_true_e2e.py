@@ -874,3 +874,104 @@ async def test_true_e2e_post_consent_account_deactivation() -> None:
         )
         assert denied.status_code == 401, denied.text
         assert denied.json()["detail"] == "Invalid provider credentials"
+
+
+async def test_existing_grant_erasure_race_and_success_audit(monkeypatch) -> None:
+    """Real signed grant, Redis, PostgreSQL, ledger and already-issued sessions."""
+    from fastapi import HTTPException
+
+    from app.api.v2 import patient_record_routes as records
+    from app.observability import audit_ledger
+    from app.security.erasure_registry import create_tombstone
+
+    async with _established_clinical_access() as ctx:
+        patient = str(ctx.graph["patient_id"])
+        provider = str(ctx.graph["provider_id"])
+        path = f"/api/v2/patient/{patient}/summary"
+        patient_token, _, _ = await issue_patient_access_session(
+            patient, str(ctx.graph["patient_subject"])
+        )
+        own_headers = {"Authorization": f"Bearer {patient_token}"}
+        own = await ctx.client.get("/api/v2/patient/me/timeline", headers=own_headers)
+        assert own.status_code == 200 and own.json()["events"]
+
+        async def assert_history():
+            async with ctx.factory() as db:
+                rows = (await db.execute(text(
+                    "SELECT action, status, chain_scope, details::text "
+                    "FROM public.audit_ledger WHERE resource = :patient AND actor_id = :provider"
+                ), {"patient": patient, "provider": provider})).all()
+                visible = await audit_ledger.read_patient_access_history_events(
+                    db, patient, limit=10
+                )
+            success = [r for r in rows if r.action == "PATIENT_RECORD_READ_SUCCESS"]
+            assert len(success) == 1
+            assert success[0].status == "SUCCESS"
+            assert success[0].chain_scope == f"hospital:{ctx.graph['hospital_id']}:consent"
+            assert json.loads(success[0][3])["metadata"]["outcome"] == "RESPONSE_PREPARED"
+            assert all(ctx.claim_data["consent_token"] not in r[3] for r in rows)
+            assert len(visible) == 1 and visible[0]["actor_uid"] == provider
+            return [row.status for row in rows if row.action == "PATIENT_RECORD_VIEW_FAILED"]
+
+        await assert_history()
+
+        async def failed_query(db, patient_id):
+            raise HTTPException(503, detail={"error_code": "SYNTHETIC_QUERY_FAILURE"})
+
+        with monkeypatch.context() as patch:
+            patch.setattr(records, "_medication_history_preview", failed_query)
+            failed = await ctx.client.get(path, headers=ctx.auth_headers)
+            assert failed.status_code == 503
+            assert "clinical_summary" not in failed.json()
+        await assert_history()
+
+        append = audit_ledger.append_audit_log
+
+        async def fail_final_only(**kwargs):
+            if kwargs["event_type"] == "PATIENT_RECORD_READ_SUCCESS":
+                return False
+            return await append(**kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(audit_ledger, "append_audit_log", fail_final_only)
+            failed = await ctx.client.get(path, headers=ctx.auth_headers)
+            assert failed.status_code == 503
+            assert "clinical_summary" not in failed.json()
+        await assert_history()
+
+        preview = records._medication_history_preview
+
+        async def block_during_query(db, patient_id):
+            data = await preview(db, patient_id)
+            async with ctx.factory.begin() as other:
+                await create_tombstone(
+                    other, patient_ref=patient, tenant_id=None, wrapping_key_type="shared"
+                )
+            return data
+
+        with monkeypatch.context() as patch:
+            patch.setattr(records, "_medication_history_preview", block_during_query)
+            raced = await ctx.client.get(path, headers=ctx.auth_headers)
+            assert raced.status_code == 410
+            assert "clinical_summary" not in raced.json()
+
+        await _assert_consent_remains_valid(ctx.redis, ctx.request_id)
+        for route, headers in (
+            (path, ctx.auth_headers),
+            (f"/api/v2/patient/{patient}/timeline", ctx.auth_headers),
+            ("/api/v2/patient/me/timeline", own_headers),
+            ("/api/v2/patient/me/records", own_headers),
+            ("/api/v2/patient/me/summary", own_headers),
+            ("/api/v2/patient/me/reports", own_headers),
+            ("/api/v2/patient/me/prescriptions", own_headers),
+        ):
+            denied = await ctx.client.get(route, headers=headers)
+            assert denied.status_code == 410
+            assert "PATIENT_DATA_ERASED" in denied.text
+            assert patient not in denied.text
+        assert (await assert_history()).count("PATIENT_DATA_ERASED") >= 3
+        async with ctx.factory() as db:
+            # Access blocked while the retained, synthetic observation still exists.
+            assert await db.scalar(select(Vitals.id).where(
+                Vitals.patient_id == uuid.UUID(patient)
+            )) is not None

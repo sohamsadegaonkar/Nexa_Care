@@ -148,6 +148,24 @@ async def test_non_access_and_identity_review_events_are_excluded():
     db.execute.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "event_type", ["PROVIDER_OBJECT_RECOVERY", "PROVIDER_OBJECT_RECOVERY_REQUESTED"]
+)
+@pytest.mark.asyncio
+async def test_recovery_never_resolves_provider_identities(event_type):
+    # Even a provider-shaped row returned by a faulty reader is internal.
+    recovery = _provider_access_row(uuid.uuid4(), uuid.uuid4(), event_type=event_type)
+    db = AsyncMock()
+    with patch(
+        "app.api.v2.patient_record_routes.read_patient_access_history_events",
+        new=AsyncMock(return_value=[recovery]),
+    ):
+        result = await get_my_access_history(patient_id=str(uuid.uuid4()), db=db)
+
+    assert result["access_history"] == []
+    db.execute.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_break_glass_access_remains_clearly_flagged():
     provider_id = uuid.uuid4()

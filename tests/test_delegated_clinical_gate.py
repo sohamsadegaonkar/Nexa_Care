@@ -11,6 +11,7 @@ from uuid import uuid4
 from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
+from tests.helpers.provider_source import PDF, PDF_HASH, scanner_patch
 
 from app.core.document_processing_gate import (
     DelegatedClinicalTrustError,
@@ -31,6 +32,7 @@ from app.services.textract_async_runtime import make_textract_reconciliation_cal
 def _job(**overrides):
     values = {
         "id": uuid4(),
+        "document_id": uuid4(),
         "patient_id": uuid4(),
         "tenant_id": uuid4(),
         "authorization_provider_id": str(uuid4()),
@@ -40,6 +42,7 @@ def _job(**overrides):
         "authorization_mfa_verified_at": datetime.now(timezone.utc),
         "authorization_assurance_policy_version": "clinical-contact-email-and-phone/v1",
         "status": "extracting",
+        "attempt_count": 0,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -137,7 +140,9 @@ def test_initial_async_denial_happens_before_any_source_read() -> None:
 
     assert result["status"] == "quarantined"
     storage.get_document_bytes.assert_not_awaited()
-    quarantine.assert_awaited_once_with(db=ANY, job_id=job.id, error_code=denial.code)
+    quarantine.assert_awaited_once_with(
+        db=ANY, job_id=job.id, error_code=denial.code, expected_attempt=0
+    )
 
 
 class _ReconciliationResult:
@@ -145,6 +150,9 @@ class _ReconciliationResult:
         self._value = value
 
     def scalar_one_or_none(self):
+        return self._value
+
+    def one_or_none(self):
         return self._value
 
 
@@ -195,6 +203,9 @@ def test_reconciliation_denial_prevents_source_prepare(
     row = SimpleNamespace(
         id=uuid4(),
         job_id=job.id,
+        job_attempt_number=job.attempt_count,
+        version=1,
+        status="RECONCILING",
         tenant_id=job.tenant_id,
         provider_job_id=None,
         provider_request_fingerprint="a" * 64,
@@ -222,7 +233,14 @@ def test_reconciliation_denial_prevents_source_prepare(
     assert outcome.outcome is ReconciliationOutcomeType.FAILED_TERMINAL
     stager.prepare_for_attempt.assert_not_awaited()
     provider.start.assert_not_awaited()
-    quarantine.assert_awaited_once_with(db=ANY, job_id=job.id, error_code=denial_code)
+    quarantine.assert_awaited_once_with(
+        db=ANY,
+        job_id=job.id,
+        error_code=denial_code,
+        expected_attempt=job.attempt_count,
+        reconciliation_claim=(row.id, row.version),
+        verify_ownership=ANY,
+    )
 
 
 def test_status_only_reconciliation_never_prepares_or_reads_source() -> None:
@@ -230,6 +248,9 @@ def test_status_only_reconciliation_never_prepares_or_reads_source() -> None:
     row = SimpleNamespace(
         id=uuid4(),
         job_id=job.id,
+        job_attempt_number=job.attempt_count,
+        version=1,
+        status="RECONCILING",
         tenant_id=job.tenant_id,
         provider_job_id="provider-job",
         provider_request_fingerprint="a" * 64,
@@ -240,7 +261,9 @@ def test_status_only_reconciliation_never_prepares_or_reads_source() -> None:
         start=AsyncMock(), check_status=AsyncMock(return_value=expected)
     )
     callback = make_textract_reconciliation_callback(
-        session_factory=_ReconciliationSessionFactory(_ReconciliationDb(row, job)),
+        session_factory=_ReconciliationSessionFactory(
+            _ReconciliationDb(row, job, ("synthetic", "application/pdf", "a" * 64))
+        ),
         provider=provider,
         stager=stager,
     )
@@ -283,8 +306,8 @@ def test_sync_source_rechecks_immediately_before_read_and_denial_reads_nothing(
         uploader_id="synthetic-provider",
         storage_ref="local://synthetic-source-race",
         content_type="application/pdf",
-        size=1,
-        content_hash="a" * 64,
+        size=len(PDF),
+        content_hash=PDF_HASH,
         uploaded_at=now,
     )
     db = _PipelineDb(job, document)
@@ -318,7 +341,7 @@ def test_sync_source_rechecks_immediately_before_read_and_denial_reads_nothing(
             return_value=extractor,
         ),
         patch(
-            "app.services.pipeline_orchestrator.append_audit_log_or_503",
+            "app.services.pipeline_orchestrator.enqueue_audit_event",
             AsyncMock(return_value=True),
         ),
         patch(
@@ -338,13 +361,20 @@ def test_sync_source_rechecks_immediately_before_read_and_denial_reads_nothing(
     storage.get_document_bytes.assert_not_awaited()
     extractor.extract_bytes.assert_not_awaited()
     assert db.added == []
-    quarantine.assert_awaited_once_with(db=db, job_id=job.id, error_code=denial_code)
+    quarantine.assert_awaited_once_with(
+        db=db,
+        job_id=job.id,
+        error_code=denial_code,
+        expected_attempt=1,
+        verify_ownership=ANY,
+    )
 
 
 @pytest.mark.parametrize(
     "denial_code",
     ["PROFESSIONAL_SUSPENDED", "DELEGATED_WORKFLOW_BINDING_INVALID"],
 )
+@scanner_patch()
 def test_sync_submit_rechecks_after_source_before_external_call(
     denial_code: str,
 ) -> None:
@@ -368,11 +398,11 @@ def test_sync_submit_rechecks_after_source_before_external_call(
         uploader_id="synthetic-provider",
         storage_ref="local://synthetic",
         content_type="application/pdf",
-        size=1,
-        content_hash="a" * 64,
+        size=len(PDF),
+        content_hash=PDF_HASH,
         uploaded_at=now,
     )
-    storage = SimpleNamespace(get_document_bytes=AsyncMock(return_value=b"%PDF"))
+    storage = SimpleNamespace(get_document_bytes=AsyncMock(return_value=PDF))
     extractor = SimpleNamespace(extract_bytes=AsyncMock())
     quarantine = AsyncMock(
         return_value=SimpleNamespace(
@@ -407,7 +437,7 @@ def test_sync_submit_rechecks_after_source_before_external_call(
             return_value=extractor,
         ),
         patch(
-            "app.services.pipeline_orchestrator.append_audit_log_or_503",
+            "app.services.pipeline_orchestrator.enqueue_audit_event",
             AsyncMock(return_value=True),
         ),
         patch(
@@ -428,7 +458,13 @@ def test_sync_submit_rechecks_after_source_before_external_call(
     storage.get_document_bytes.assert_awaited_once()
     assert recheck.await_count == 3
     extractor.extract_bytes.assert_not_awaited()
-    quarantine.assert_awaited_once_with(db=ANY, job_id=job.id, error_code=denial_code)
+    quarantine.assert_awaited_once_with(
+        db=ANY,
+        job_id=job.id,
+        error_code=denial_code,
+        expected_attempt=1,
+        verify_ownership=ANY,
+    )
 
 
 def test_async_submission_and_handoff_have_mandatory_current_trust_boundaries() -> None:
@@ -452,21 +488,23 @@ def test_async_submission_and_handoff_have_mandatory_current_trust_boundaries() 
         source.index("async def retrieve_and_complete_provider_attempt") :
     ]
 
+    assert "before_write=before_write" in start
+    assert "before_write=" in reconciliation
     assert "before_provider_submission: BeforeProviderSubmissionGuard" in start
     assert (
-        start.index("staged = await stager.stage(prepared)")
-        < start.index("await before_provider_submission()")
+        start.index("staged = await stager.stage(")
+        < start.rindex("await before_provider_submission()")
         < start.index("await provider.start(")
     )
     first_recheck = reconciliation.index(
         "await recheck_delegated_document_processing_trust(job=job, db=db)"
     )
-    last_recheck = reconciliation.rindex(
-        "await recheck_delegated_document_processing_trust(job=job, db=db)"
-    )
+    assert "before_write=current_claim" in reconciliation
+    assert "before_source_retrieval=current_claim" in reconciliation
+    last_recheck = reconciliation.rindex("await current_claim()")
     assert first_recheck < reconciliation.index("prepare_for_attempt(")
     assert (
-        reconciliation.index("staged = await stager.stage(prepared)")
+        reconciliation.index("staged = await stager.stage(")
         < last_recheck
         < reconciliation.index("await provider.start(")
     )
@@ -474,3 +512,63 @@ def test_async_submission_and_handoff_have_mandatory_current_trust_boundaries() 
         "await provider.retrieve_complete_result("
     )
     assert retrieval.count("await _recheck_attempt_trust(") == 3
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+async def test_live_provider_and_consent_cannot_override_erasure(unavailable):
+    from app.security.erasure_registry import (
+        ErasureRegistryUnavailable,
+        _PatientErasedSignal,
+    )
+
+    job = _job()
+    failure = (
+        ErasureRegistryUnavailable()
+        if unavailable
+        else _PatientErasedSignal(str(job.patient_id))
+    )
+    with (
+        patch(
+            "app.core.document_processing_gate.validate_live_document_processing_request",
+            AsyncMock(return_value=object()),
+        ),
+        patch(
+            "app.core.document_processing_gate.ClinicalEligibilityService.evaluate_delegated",
+            AsyncMock(return_value=SimpleNamespace(allowed=True)),
+        ),
+        patch(
+            "app.core.document_processing_gate.check_erasure_registry",
+            AsyncMock(side_effect=failure),
+        ),
+        pytest.raises(DelegatedClinicalTrustError) as denial,
+    ):
+        await recheck_delegated_document_processing_trust(job=job, db=object())
+    assert denial.value.code == (
+        "DELEGATED_ERASURE_REGISTRY_UNAVAILABLE"
+        if unavailable
+        else "DELEGATED_ERASURE_ACCESS_BLOCKED"
+    )
+
+
+async def test_stale_reconciliation_claim_cannot_read_or_submit():
+    from app.services.provider_ingestion_worker import LeaseLost
+
+    job = _job()
+    row = SimpleNamespace(
+        id=uuid4(),
+        job_id=job.id,
+        provider_job_id=None,
+        provider_request_fingerprint="a" * 64,
+        status="RECONCILING",
+        version=2,
+    )
+    stager, provider = AsyncMock(), AsyncMock()
+    callback = make_textract_reconciliation_callback(
+        session_factory=_ReconciliationSessionFactory(_ReconciliationDb(row, job)),
+        provider=provider,
+        stager=stager,
+    )
+    with pytest.raises(LeaseLost):
+        await callback(_reconciliation_claim(row))
+    stager.prepare_for_attempt.assert_not_awaited()
+    provider.start.assert_not_awaited()

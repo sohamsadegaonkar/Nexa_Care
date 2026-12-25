@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections.abc import AsyncGenerator
 from functools import lru_cache
+import os
 import ssl
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
+from sqlalchemy import event
+from sqlalchemy.engine import make_url
 from sqlalchemy.pool import NullPool
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -18,7 +21,12 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from app.core.config import ConfigError, DatabaseConfig, get_database_config
+from app.core.config import (
+    ConfigError,
+    DatabaseConfig,
+    get_database_config,
+    runtime_environment,
+)
 
 
 def create_database_ssl_context(ca_path: Path | str | None) -> ssl.SSLContext | None:
@@ -54,7 +62,9 @@ def build_database_connect_args(
 
     parsed = urlsplit(config.url)
     query_params = parse_qs(parsed.query)
-    conflicting_keys = {"ssl", "sslmode", "sslrootcert", "sslcert", "sslkey"} & set(query_params.keys())
+    conflicting_keys = {"ssl", "sslmode", "sslrootcert", "sslcert", "sslkey"} & set(
+        query_params.keys()
+    )
     if conflicting_keys:
         raise ConfigError(
             f"DATABASE_URL query contains conflicting TLS parameters: {', '.join(sorted(conflicting_keys))}. "
@@ -73,18 +83,61 @@ def build_database_connect_args(
     return connect_args
 
 
-@lru_cache
-def get_async_engine() -> AsyncEngine:
-    """Create a cached async engine bound to DATABASE_URL."""
+def _reset_session(connection, _record, state) -> None:
+    # A rollback alone leaves role, GUCs, temp tables and session locks behind.
+    # Run outside a transaction. SQLAlchemy invalidates on any reset failure.
+    if not state.terminate_only:
+        connection.rollback()
+        connection.run_async(lambda raw: raw.execute("DISCARD ALL", timeout=2))
 
-    config = get_database_config()
-    return create_async_engine(
+
+def build_database_engine(
+    config: DatabaseConfig, *, local_pool_size: int = 0
+) -> AsyncEngine:
+    """Round 1 is limited to direct loopback asyncpg. Never stack on a hosted pooler."""
+    if type(local_pool_size) is not int or (
+        local_pool_size != 0 and not 2 <= local_pool_size <= 32
+    ):
+        raise ConfigError("NEXA_LOCAL_DB_POOL_SIZE must be 0 or 2 through 32")
+    options: dict[str, Any] = {"poolclass": NullPool}
+    if local_pool_size:
+        url = make_url(config.url)
+        if (
+            runtime_environment() not in {"local", "test", "development"}
+            or url.drivername != "postgresql+asyncpg"
+            or url.host not in {"127.0.0.1", "::1"}
+            or url.query
+            or not url.port
+        ):
+            raise ConfigError(
+                "Pooling requires a local, test or development runtime and direct loopback asyncpg URL with port and no query"
+            )
+        # The independent cleanup journal needs a second checkout inside 5s.
+        options = dict(
+            pool_size=local_pool_size,
+            max_overflow=0,
+            pool_timeout=1,
+            pool_reset_on_return=None,
+        )
+    engine = create_async_engine(
         config.url,
         echo=config.echo_sql,
         pool_pre_ping=True,
-        poolclass=NullPool,
         connect_args=build_database_connect_args(config),
+        **options,
     )
+    if local_pool_size:
+        event.listen(engine.sync_engine, "reset", _reset_session)
+    return engine
+
+
+@lru_cache
+def get_async_engine() -> AsyncEngine:
+    """Create a cached engine. Keep NullPool unless explicitly qualifying locally."""
+    value = os.getenv("NEXA_LOCAL_DB_POOL_SIZE", "0")
+    if not (value.isascii() and value.isdecimal() and len(value) <= 2):
+        raise ConfigError("Invalid NEXA_LOCAL_DB_POOL_SIZE")
+    return build_database_engine(get_database_config(), local_pool_size=int(value))
 
 
 @lru_cache

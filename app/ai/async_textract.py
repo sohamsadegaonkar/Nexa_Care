@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
 from enum import Enum
 from typing import Any
 
@@ -260,7 +261,11 @@ class AsyncTextractProvider:
         return ProviderReconciliationOutcome(outcome)
 
     async def retrieve_complete_result(
-        self, *, provider_job_id: str, expected_page_count: int
+        self,
+        *,
+        provider_job_id: str,
+        expected_page_count: int,
+        before_page: Callable[[], Awaitable[None]] | None = None,
     ) -> ExtractionProviderResult:
         """Retrieve and validate every page before exposing an extraction result."""
 
@@ -283,6 +288,8 @@ class AsyncTextractProvider:
             kwargs: dict[str, Any] = {"JobId": job_id, "MaxResults": 1000}
             if next_token is not None:
                 kwargs["NextToken"] = next_token
+            if before_page is not None:
+                await before_page()
             response = await self._call("get_document_analysis", **kwargs)
             try:
                 status = AsyncTextractStatus(response.get("JobStatus"))

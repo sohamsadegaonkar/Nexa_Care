@@ -18,8 +18,10 @@ grants access to the requested patient_id.
 
 from __future__ import annotations
 
-from app.security.audit_context import AuditDomain, current_audit_context
+from app.security.audit_context import AuditContext, AuditDomain, current_audit_context
 
+import asyncio
+import hashlib
 import logging
 import json
 import os
@@ -91,6 +93,18 @@ from app.security.erasure_registry import (
 )
 from app.security.provider_capabilities import ClinicalCapability
 from app.ai.extractor import TEXTRACT_MAX_SYNC_BYTES
+from app.services.patient_external_record_source_safety import (
+    PatientSourceSafetyError,
+    qualify_patient_source_for_extraction,
+)
+from app.services.provider_upload import ProviderUpload, UploadConflict
+from app.services.provider_archive_recovery import ArchiveWrite
+from app.services.provider_ingestion_worker import SYNC_HELD, SYNC_UNCONFIRMED
+from app.services.provider_ocr_reconciliation import (
+    SyncDecision,
+    pending_sync_case,
+    reconcile_sync_ocr,
+)
 from app.services.pipeline_orchestrator import process_extraction_job
 from app.services.record_ingestion import ingest_extracted_fields
 from app.services.document_storage import get_document_storage
@@ -196,6 +210,9 @@ class ExtractionJobStatusResponse(BaseModel):
     document_type: str
     provider: str | None = None
     provider_version: str | None = None
+    sync_reconciliation_case_id: str | None = None
+    sync_reconciliation_attempt: int | None = None
+    sync_reconciliation_version: int | None = None
     document_confidence: float | None = None
     routing_lane: Literal["SOURCE_ONLY", "QUARANTINE"] | None = None
     routing_reasons: list[str] = Field(default_factory=list)
@@ -314,6 +331,32 @@ def _validated_upload_type(
     return safe_name, expected
 
 
+async def _require_unerased(patient_id: uuid.UUID, db: AsyncSession) -> None:
+    try:
+        await check_erasure_registry(str(patient_id), db)
+    except _PatientErasedSignal as exc:
+        raise HTTPException(
+            410, detail={"error_code": "PATIENT_ACCESS_ERASED"}
+        ) from exc
+    except ErasureRegistryUnavailable as exc:
+        raise HTTPException(
+            503, detail={"error_code": "ERASURE_REGISTRY_UNAVAILABLE"}
+        ) from exc
+
+
+async def _qualify_source(
+    data: bytes, mime_type: str, expected_hash: str | None
+) -> None:
+    try:
+        await qualify_patient_source_for_extraction(
+            data, mime_type=mime_type, expected_hash=expected_hash or ""
+        )
+    except PatientSourceSafetyError as exc:
+        raise HTTPException(
+            503 if exc.retryable else 422, detail={"error_code": exc.code}
+        ) from exc
+
+
 async def _run_extraction_job(job_id: str) -> None:
     async with get_session_factory()() as task_db:
         await process_extraction_job(job_id, task_db)
@@ -366,101 +409,129 @@ async def upload_pipeline_document(
         file.filename or "", file.content_type or "", data
     )
 
+    digest = hashlib.sha256(data).hexdigest()
+    await _require_unerased(patient_id, db)
+    await _qualify_source(data, mime_type, digest)
+
+    async def reauthorize_upload() -> None:
+        await enforce_current_clinical_capability(
+            request=request,
+            provider=provider,
+            db=db,
+            capability=ClinicalCapability.DOCUMENTS_UPLOAD,
+        )
+        await authorize_document_processing(
+            token=x_consent_token,
+            patient_id=str(patient_id),
+            provider=provider,
+            operation=DocumentProcessingOperation.UPLOAD_DOCUMENT,
+            consent_request_id=capability.request_id,
+        )
+        await _require_unerased(patient_id, db)
+
+    if bool(related_document_id) != bool(source_relation_type):
+        raise HTTPException(
+            409, detail={"error_code": "SOURCE_RELATION_INPUT_INCOMPLETE"}
+        )
+    if idempotency_key is not None and not 1 <= len(idempotency_key.strip()) <= 192:
+        raise HTTPException(422, detail={"error_code": "UPLOAD_KEY_INVALID"})
+
     pid_uuid = patient_id
     doc_uuid = uuid.uuid4()
     job_uuid = uuid.uuid4()
-    now = datetime.now(timezone.utc)
     tenant_id = provider.hospital.hospital_id
-    request_id = idempotency_key or str(uuid.uuid4())
+    upload = ProviderUpload(
+        tenant=tenant_id,
+        patient=pid_uuid,
+        actor=provider.actor_uid,
+        consent=str(capability.request_id),
+        digest=digest,
+        mime=mime_type,
+        source=source_system,
+        related=related_document_id,
+        relation=source_relation_type,
+        key=idempotency_key,
+    )
     storage = get_document_storage()
+    archive = None
     try:
+        existing, replay = await upload.resolve(db)
+        await reauthorize_upload()
+        if existing is not None:
+            if not replay:
+                await upload.remember(db, existing.id)
+            result = {
+                "job_id": str(existing.id),
+                "patient_id": str(pid_uuid),
+                "filename": fname,
+                "status": existing.status,
+                "duplicate": True,
+            }
+            await db.commit()
+            return result
+
+        archive = ArchiveWrite(db, upload, doc_uuid, storage)
+
+        async def reserve_write(key: str, ciphertext_hash: str) -> None:
+            await archive.reserve(key, ciphertext_hash)
+            # The independent receipt transaction can outlive the prior grant.
+            await reauthorize_upload()
+
         stored = await storage.put_document(
             data,
+            reserve=reserve_write,
             tenant_id=str(tenant_id),
             patient_id=str(pid_uuid),
             mime_type=mime_type,
         )
-    finally:
+        await archive.confirm(stored)
+        if (
+            stored.content_hash != digest
+            or stored.size != len(data)
+            or stored.mime_type != mime_type
+        ):
+            raise HTTPException(503, detail={"error_code": "DOCUMENT_STORAGE_MISMATCH"})
         del data
-
-    existing = (
-        await db.execute(
-            select(DocumentStorage).where(
-                DocumentStorage.tenant_id == tenant_id,
-                DocumentStorage.patient_id == pid_uuid,
-                DocumentStorage.content_hash == stored.content_hash,
-            )
+        now = datetime.now(timezone.utc)
+        ds = DocumentStorage(
+            id=doc_uuid,
+            patient_id=pid_uuid,
+            tenant_id=tenant_id,
+            uploader_id=provider.actor_uid,
+            storage_ref=stored.storage_ref,
+            content_type=mime_type,
+            size=stored.size,
+            content_hash=stored.content_hash,
+            original_filename=fname,
+            upload_purpose="ai_document_ingestion",
+            consent_session_id=getattr(capability, "request_id", None),
+            source_system=source_system[:64],
+            uploaded_at=now,
         )
-    ).scalar_one_or_none()
-    if existing is not None:
-        await storage.delete_document(
-            stored.storage_ref, tenant_id=str(tenant_id), patient_id=str(pid_uuid)
+        ej = ExtractionJob(
+            id=job_uuid,
+            patient_id=pid_uuid,
+            tenant_id=tenant_id,
+            uploader_id=provider.actor_uid,
+            authorization_provider_id=provider.actor_uid,
+            consent_request_id=str(getattr(capability, "request_id", "")),
+            authorization_initiated_at=initiation_assurance.initiated_at,
+            authorization_authentication_method=(
+                initiation_assurance.authentication_method.value
+            ),
+            authorization_mfa_verified_at=initiation_assurance.mfa_verified_at,
+            authorization_assurance_policy_version=(
+                initiation_assurance.assurance_policy_version
+            ),
+            document_id=doc_uuid,
+            document_type=mime_type,
+            status="extraction_pending",
+            request_id=str(job_uuid),
+            created_at=now,
         )
-        existing_job = (
-            (
-                await db.execute(
-                    select(ExtractionJob)
-                    .where(ExtractionJob.document_id == existing.id)
-                    .order_by(ExtractionJob.created_at.desc())
-                )
-            )
-            .scalars()
-            .first()
-        )
-        if related_document_id or source_relation_type:
-            raise HTTPException(
-                status_code=409,
-                detail={"error_code": "SOURCE_RELATION_DUPLICATE_UPLOAD_UNSUPPORTED"},
-            )
-        return {
-            "job_id": str(existing_job.id) if existing_job else None,
-            "patient_id": str(pid_uuid),
-            "filename": fname,
-            "status": existing_job.status if existing_job else "uploaded",
-            "duplicate": True,
-        }
-    ds = DocumentStorage(
-        id=doc_uuid,
-        patient_id=pid_uuid,
-        tenant_id=tenant_id,
-        uploader_id=provider.actor_uid,
-        storage_ref=stored.storage_ref,
-        content_type=mime_type,
-        size=stored.size,
-        content_hash=stored.content_hash,
-        original_filename=fname,
-        upload_purpose="ai_document_ingestion",
-        consent_session_id=getattr(capability, "request_id", None),
-        source_system=source_system[:64],
-        uploaded_at=now,
-    )
-    ej = ExtractionJob(
-        id=job_uuid,
-        patient_id=pid_uuid,
-        tenant_id=tenant_id,
-        uploader_id=provider.actor_uid,
-        authorization_provider_id=provider.actor_uid,
-        consent_request_id=str(getattr(capability, "request_id", "")),
-        authorization_initiated_at=initiation_assurance.initiated_at,
-        authorization_authentication_method=(
-            initiation_assurance.authentication_method.value
-        ),
-        authorization_mfa_verified_at=initiation_assurance.mfa_verified_at,
-        authorization_assurance_policy_version=(
-            initiation_assurance.assurance_policy_version
-        ),
-        document_id=doc_uuid,
-        document_type=mime_type,
-        status="extraction_pending",
-        request_id=request_id[:64],
-        created_at=now,
-    )
-    db.add(ds)
-    db.add(ej)
-    try:
+        db.add(ds)
+        db.add(ej)
         await db.flush()
-        if bool(related_document_id) != bool(source_relation_type):
-            raise ClinicalEvidenceIntegrityError("SOURCE_RELATION_INPUT_INCOMPLETE")
         if related_document_id and source_relation_type:
             await create_source_relationship(
                 db,
@@ -476,12 +547,41 @@ async def upload_pipeline_document(
                 consent_request_id=str(getattr(capability, "request_id", "")),
                 created_at=now,
             )
-        await db.commit()
-    except Exception as exc:
-        await db.rollback()
-        await storage.delete_document(
-            stored.storage_ref, tenant_id=str(tenant_id), patient_id=str(pid_uuid)
+        await upload.remember(db, job_uuid)
+        await enqueue_audit_event(
+            db,
+            audit_context=AuditContext.for_tenant(
+                tenant_id=str(tenant_id), domain=AuditDomain.PIPELINE
+            ),
+            idempotency_key=f"provider-upload:{job_uuid}",
+            actor_id=provider.actor_uid,
+            event_type="DOCUMENT_UPLOADED",
+            target_id=str(doc_uuid),
+            patient_id=str(pid_uuid),
+            metadata={
+                "job_id": str(job_uuid),
+                "size": stored.size,
+                "mime_type": mime_type,
+            },
         )
+        await archive.receipt.mark(db, "accepted")
+        await reauthorize_upload()
+        await db.commit()
+    except (Exception, asyncio.CancelledError) as exc:
+        await db.rollback()
+        if archive is not None:
+            try:
+                # The fresh transaction sees committed receipts even after a
+                # lost acknowledgement. Never delete by a bare storage key.
+                await archive.rollback_cleanup()
+            except Exception:
+                logger.error("provider_upload_cleanup_unconfirmed")
+        if isinstance(exc, (HTTPException, asyncio.CancelledError)):
+            raise
+        if isinstance(exc, UploadConflict):
+            raise HTTPException(
+                409, detail={"error_code": "PROVIDER_UPLOAD_CONFLICT"}
+            ) from exc
         if isinstance(exc, ClinicalEvidenceIntegrityError):
             error_code = str(exc)
             source_relation_status = {
@@ -496,24 +596,15 @@ async def upload_pipeline_document(
                 status_code=source_relation_status,
                 detail={"error_code": error_code},
             ) from exc
-        raise
+        raise HTTPException(
+            503, detail={"error_code": "PROVIDER_UPLOAD_UNAVAILABLE"}
+        ) from exc
 
-    await append_audit_log_or_503(
-        audit_context=current_audit_context(AuditDomain.PIPELINE),
-        actor_uid=provider.actor_uid,
-        event_type="DOCUMENT_UPLOADED",
-        target_id=str(doc_uuid),
-        status="SUCCESS",
-        metadata={
-            "job_id": str(job_uuid),
-            "patient_id": str(pid_uuid),
-            "tenant_id": str(tenant_id),
-            "request_id": request_id,
-            "size": stored.size,
-            "mime_type": mime_type,
-        },
-    )
-    background_tasks.add_task(_run_extraction_job, str(job_uuid))
+    # Fast dispatch is optional. The committed pending row is the durable queue.
+    try:
+        background_tasks.add_task(_run_extraction_job, str(job_uuid))
+    except Exception:
+        logger.warning("provider_upload_dispatch_deferred")
 
     return {
         "job_id": str(job_uuid),
@@ -587,6 +678,10 @@ async def get_extraction_job(
         .scalars()
         .all()
     )
+    sync_hold = job.error_code in SYNC_HELD
+    if sync_hold and candidate_rows:
+        # An unconfirmed dispatch cannot attest to any clinical candidates.
+        raise HTTPException(409, detail={"error_code": "SYNC_RECONCILIATION_CONFLICT"})
     for row in candidate_rows:
         _assert_candidate_authorization_binding(
             candidate=row, job=job, provider=provider
@@ -691,9 +786,16 @@ async def get_extraction_job(
             else []
         )
 
+    pending_sync = None
+    if sync_hold:
+        if job.status == "quarantined" and job.error_code == SYNC_UNCONFIRMED:
+            pending_sync = await pending_sync_case(db, job)
+        await _require_unerased(job.patient_id, db)
     identity_validation = (
         "failed"
         if identity_privacy_block
+        else "not_completed"
+        if sync_hold
         else "passed"
         if job.status
         in {
@@ -712,6 +814,9 @@ async def get_extraction_job(
         "document_type": job.document_type,
         "provider": job.extractor_provider,
         "provider_version": job.extractor_version,
+        "sync_reconciliation_case_id": str(pending_sync) if pending_sync else None,
+        "sync_reconciliation_attempt": job.attempt_count if pending_sync else None,
+        "sync_reconciliation_version": job.version if pending_sync else None,
         "document_confidence": (
             candidate_rows[0].document_confidence if candidate_rows else None
         ),
@@ -732,6 +837,7 @@ async def get_extraction_job(
 
 @router.get("/jobs/{job_id}/document", status_code=status.HTTP_200_OK)
 async def get_extraction_job_document(
+    request: Request,
     job_id: str,
     provider: ProviderContext = Depends(
         require_clinical_capability(ClinicalCapability.DOCUMENTS_REVIEW)
@@ -748,14 +854,34 @@ async def get_extraction_job_document(
         raise HTTPException(
             status_code=404, detail={"error_code": "DOCUMENT_NOT_FOUND"}
         )
-    capability = await authorize_document_processing(
-        token=x_consent_token,
-        patient_id=str(job.patient_id),
-        provider=provider,
-        operation=DocumentProcessingOperation.READ_DOCUMENT_SOURCE,
-        consent_request_id=job.consent_request_id,
-    )
-    assert_job_authorization_binding(job=job, capability=capability, provider=provider)
+
+    async def reauthorize_source() -> None:
+        current = await enforce_current_clinical_capability(
+            request=request,
+            provider=provider,
+            db=db,
+            capability=ClinicalCapability.DOCUMENTS_REVIEW,
+        )
+        capability = await authorize_document_processing(
+            token=x_consent_token,
+            patient_id=str(job.patient_id),
+            provider=current,
+            operation=DocumentProcessingOperation.READ_DOCUMENT_SOURCE,
+            consent_request_id=job.consent_request_id,
+        )
+        assert_job_authorization_binding(
+            job=job, capability=capability, provider=current
+        )
+        if (
+            job.status in {"quarantined", "identity_mismatch"}
+            or getattr(job, "error_code", None) in SYNC_HELD
+        ):
+            raise HTTPException(
+                403, detail={"error_code": "DOCUMENT_SOURCE_RESTRICTED"}
+            )
+        await _require_unerased(job.patient_id, db)
+
+    await reauthorize_source()
     document = (
         await db.execute(
             select(DocumentStorage).where(DocumentStorage.id == job.document_id)
@@ -765,6 +891,8 @@ async def get_extraction_job_document(
         raise HTTPException(
             status_code=404, detail={"error_code": "DOCUMENT_NOT_FOUND"}
         )
+    if document.patient_id != job.patient_id or document.tenant_id != job.tenant_id:
+        raise HTTPException(403, detail={"error_code": "JOB_AUTHORIZATION_MISMATCH"})
     try:
         content = await get_document_storage().get_document_bytes(
             document.storage_ref,
@@ -776,7 +904,19 @@ async def get_extraction_job_document(
             status_code=503,
             detail={"error_code": "DOCUMENT_STORAGE_UNAVAILABLE"},
         ) from exc
-    filename = os.path.basename(document.original_filename or "document")
+    await _qualify_source(content, document.content_type, document.content_hash)
+    original = (document.content_hash, document.content_type, document.storage_ref)
+    await db.refresh(job, with_for_update=True)
+    await db.refresh(document, with_for_update=True)
+    if (
+        job.document_id != document.id
+        or job.patient_id != document.patient_id
+        or job.tenant_id != document.tenant_id
+        or original
+        != (document.content_hash, document.content_type, document.storage_ref)
+    ):
+        raise HTTPException(403, detail={"error_code": "JOB_AUTHORIZATION_MISMATCH"})
+    await reauthorize_source()
     await append_audit_log_or_503(
         audit_context=current_audit_context(AuditDomain.PIPELINE),
         actor_uid=provider.actor_uid,
@@ -796,7 +936,8 @@ async def get_extraction_job_document(
         content=content,
         media_type=document.content_type,
         headers={
-            "Content-Disposition": f'inline; filename="{filename}"',
+            "Content-Disposition": "inline",
+            "X-Content-Type-Options": "nosniff",
             "Cache-Control": "private, no-store",
         },
     )
@@ -1339,7 +1480,11 @@ def _adjudication_failure(exc: AdjudicationError) -> HTTPException:
         else 422
         if exc.code in malformed
         else 503
-        if exc.code == "ADJUDICATION_ERASURE_REGISTRY_UNAVAILABLE"
+        if exc.code
+        in {
+            "ADJUDICATION_ERASURE_REGISTRY_UNAVAILABLE",
+            "ADJUDICATION_SOURCE_UNAVAILABLE",
+        }
         else 409,
         detail={"error_code": exc.code},
     )
@@ -1354,6 +1499,7 @@ def _failure_quarantine_failure(exc: FailureQuarantineError) -> HTTPException:
         "FAILURE_QUARANTINE_ERASURE_ACCESS_BLOCKED",
     }
     unavailable = {
+        "FAILURE_QUARANTINE_AUDIT_UNAVAILABLE",
         "FAILURE_QUARANTINE_CONSENT_UNAVAILABLE",
         "FAILURE_QUARANTINE_ERASURE_REGISTRY_UNAVAILABLE",
     }
@@ -1399,17 +1545,31 @@ def _failure_quarantine_response(
 
 @router.post("/failure-quarantines/{case_id}/disposition")
 async def apply_failure_quarantine_terminal_disposition(
+    request: Request,
     case_id: str,
-    payload: FailureQuarantineDispositionRequest,
+    payload: FailureQuarantineDispositionRequest | SyncDecision,
     provider: ProviderContext = Depends(
         require_clinical_capability(ClinicalCapability.DOCUMENTS_REVIEW)
     ),
     db: AsyncSession = Depends(get_db_session),
+    x_consent_token: str | None = Header(default=None, alias="X-Consent-Token"),
 ):
     """Apply a human-only terminal operational disposition, never a clinical commit."""
     try:
+        if isinstance(payload, SyncDecision):
+            response = await reconcile_sync_ocr(
+                db,
+                case_id=_parse_uuid(case_id),
+                request=request,
+                provider=provider,
+                token=x_consent_token,
+                decision=payload,
+            )
+            await db.commit()
+            return response
         case = await apply_failure_quarantine_disposition(
             db,
+            request=request,
             case_id=_parse_uuid(case_id),
             provider=provider,
             disposition=payload.disposition,
@@ -1421,8 +1581,15 @@ async def apply_failure_quarantine_terminal_disposition(
     except FailureQuarantineError as exc:
         await db.rollback()
         raise _failure_quarantine_failure(exc) from exc
+    except HTTPException:
+        await db.rollback()
+        raise
     except Exception:
         await db.rollback()
+        if isinstance(payload, SyncDecision):
+            raise HTTPException(
+                503, detail={"error_code": "SYNC_RECONCILIATION_UNAVAILABLE"}
+            ) from None
         raise
 
 
@@ -1710,6 +1877,7 @@ async def commit_human_adjudication(
 
 @router.get("/adjudication-cases/{case_id}/source")
 async def get_adjudication_source(
+    request: Request,
     case_id: str,
     x_review_session_id: str = Header(alias="X-Review-Session-ID"),
     provider: ProviderContext = Depends(
@@ -1722,6 +1890,12 @@ async def get_adjudication_source(
             db,
             case_id=_parse_uuid(case_id),
             provider=provider,
+            reauthenticate=lambda: enforce_current_clinical_capability(
+                request=request,
+                provider=provider,
+                db=db,
+                capability=ClinicalCapability.DOCUMENTS_REVIEW,
+            ),
             review_session_id=x_review_session_id,
         )
         await db.commit()

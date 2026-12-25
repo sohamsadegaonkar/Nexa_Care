@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from 'react'
 
 import {
   fetchPatientRecord,
+  recordHistoryLabels,
   PatientRecordError,
   type PatientClinicalData,
   type PatientDemographics,
@@ -83,13 +84,13 @@ function mapEmergencySummaryToRecordResponse(
 ): PatientRecordResponse {
   const categories = data.categories ?? {}
   const allergiesCat = categories['allergies']
-  const medsCat = categories['active_medications']
   const diagnosesCat = categories['diagnoses']
 
   return {
     demographics: {},
     clinical: {
-      medications: ((medsCat?.items as any[]) ?? []).map((m) => `${m.name} (${m.frequency})`),
+      // Legacy emergency payloads may contain history without confirmation.
+      medications: categories['active_medications'] ? ['Current medication use is unconfirmed.'] : [],
       allergies: ((allergiesCat?.items as any[]) ?? []).map((a) => `${a.allergen} (${a.severity})`),
       recent_diagnoses: ((diagnosesCat?.items as any[]) ?? []).map((d) => d.summary),
     },
@@ -260,8 +261,7 @@ export function ProfileScreen({ patientId, workflowId }: ProfileScreenProps) {
   const patientName = demographics.name ?? demographics.patient_name
   const bloodType = demographics.bloodType ?? demographics.blood_type
   const contactInfo = demographics.contactInfo ?? demographics.contact_info ?? demographics.phone
-  const medications = asList(clinical.medications ?? clinical.prescriptions ?? record.medications)
-  const allergies = asList(clinical.allergies ?? record.allergies)
+  const { medications, allergies } = recordHistoryLabels(record)
   const recentDiagnoses = asList(
     clinical.recentDiagnoses ?? clinical.recent_diagnoses ?? clinical.diagnoses
   )
@@ -367,7 +367,7 @@ export function ProfileScreen({ patientId, workflowId }: ProfileScreenProps) {
             Clinical Data
           </Text>
           <ClinicalBlock
-            title="Medications"
+            title={isEmergency ? 'Current medication use' : 'Medication history · Current use unconfirmed'}
             items={medications}
           />
           <ClinicalBlock

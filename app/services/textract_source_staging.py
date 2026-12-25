@@ -10,6 +10,8 @@ values.
 from __future__ import annotations
 
 import asyncio
+import base64
+from collections.abc import Awaitable, Callable
 import hashlib
 import hmac
 import io
@@ -19,7 +21,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from botocore.exceptions import ClientError
-from sqlalchemy import select
+from sqlalchemy import String, cast, func, select
+from datetime import timedelta
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.pipeline import (
@@ -27,10 +30,27 @@ from app.models.pipeline import (
     ExtractionJob,
     ExtractionProviderJobRecord,
 )
+from app.security.erasure_registry import check_erasure_registry
+from app.services.patient_external_record_source_safety import (
+    qualify_patient_source_for_extraction,
+)
 from app.services.document_storage import DocumentStorage, DocumentStorageError
+from app.services.provider_retention import (
+    receipt_released,
+    s3_acknowledged,
+    s3_released,
+    valid_version,
+)
+from app.services.provider_object_receipts import (
+    STAGE,
+    ObjectReceipt,
+    namespace,
+    receipts,
+)
 
 _MAX_BYTES = 500 * 1024 * 1024
 _MAX_PAGES = 3000
+_CLEANUP_STATES = ("COMPLETE", "FAILED_RETRYABLE", "FAILED_TERMINAL", "SUPERSEDED")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -91,6 +111,8 @@ class TextractStagingMetadata:
     content_hash: str
     page_count: int
     reused: bool = False
+    version_id: str | None = None
+    etag: str | None = None
 
 
 def _uuid(value: object, code: str) -> uuid.UUID:
@@ -188,6 +210,7 @@ class TextractSourceStager:
         db: AsyncSession,
         *,
         provider_attempt_id: uuid.UUID | str,
+        before_source_retrieval: Callable[[], Awaitable[None]],
         require_multipage: bool = True,
     ) -> PreparedTextractSource:
         attempt_uuid = _uuid(provider_attempt_id, "ASYNC_PROVIDER_ATTEMPT_NOT_FOUND")
@@ -207,6 +230,7 @@ class TextractSourceStager:
             tenant_id=attempt.tenant_id,
             patient_id=attempt.patient_id,
             source_document_id=attempt.source_document_id,
+            before_source_retrieval=before_source_retrieval,
             require_multipage=require_multipage,
         )
 
@@ -219,6 +243,7 @@ class TextractSourceStager:
         tenant_id: uuid.UUID | str,
         patient_id: uuid.UUID | str,
         source_document_id: uuid.UUID | str,
+        before_source_retrieval: Callable[[], Awaitable[None]],
         require_multipage: bool = True,
     ) -> PreparedTextractSource:
         attempt_uuid = _uuid(provider_attempt_id, "ASYNC_PROVIDER_ATTEMPT_NOT_FOUND")
@@ -253,6 +278,7 @@ class TextractSourceStager:
             or not document.storage_ref.startswith("s3://")
         ):
             raise TextractSourceStagingError("ASYNC_PROVIDER_GRAPH_BINDING_MISMATCH")
+        await before_source_retrieval()
         try:
             source = await self.storage.get_document_bytes(
                 document.storage_ref,
@@ -264,7 +290,7 @@ class TextractSourceStager:
                 "ASYNC_PROVIDER_SOURCE_UNAVAILABLE"
             ) from exc
         digest = hashlib.sha256(source).hexdigest()
-        if document.content_hash and (
+        if not document.content_hash or (
             not _SHA256_RE.fullmatch(document.content_hash)
             or not hmac.compare_digest(digest, document.content_hash)
         ):
@@ -288,143 +314,420 @@ class TextractSourceStager:
             ),
         )
 
-    async def stage(self, prepared: PreparedTextractSource) -> TextractStagingMetadata:
+    async def _require_unique_version(self, key: str, version: str | None) -> None:
+        """Without a PUT response, never infer ownership from the latest key alone."""
+        if not version or version == "null":
+            raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
+        history = await self._io(
+            "list_object_versions", Bucket=self.config.bucket, Prefix=key, MaxKeys=2
+        )
+        if (
+            history.get("IsTruncated") is not False
+            or history.get("DeleteMarkers")
+            or [(v["Key"], v["VersionId"]) for v in history.get("Versions", [])]
+            != [(key, version)]
+        ):
+            raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
+
+    async def stage(
+        self,
+        prepared: PreparedTextractSource,
+        *,
+        before_write: Callable[[], Awaitable[None]],
+        allow_create: bool = True,
+        write_id: str | None = None,
+    ) -> TextractStagingMetadata:
+        if (
+            prepared.bucket != self.config.bucket
+            or prepared.key
+            != deterministic_staging_key(
+                tenant_id=prepared.tenant_id,
+                provider_attempt_id=prepared.provider_attempt_id,
+            )
+            or prepared.content_type != "application/pdf"
+        ):
+            raise TextractSourceStagingError("ASYNC_PROVIDER_GRAPH_BINDING_MISMATCH")
+        decision = await qualify_patient_source_for_extraction(
+            prepared.bytes_,
+            mime_type=prepared.content_type,
+            expected_hash=prepared.content_hash,
+        )
+        if decision.page_count != prepared.page_count:
+            raise TextractSourceStagingError("ASYNC_PROVIDER_SOURCE_PAGE_COUNT_INVALID")
+        checksum = base64.b64encode(bytes.fromhex(decision.content_hash)).decode(
+            "ascii"
+        )
         expected = {
             "source-sha256": prepared.content_hash,
             "source-document-id": str(prepared.source_document_id),
             "source-tenant-id": str(prepared.tenant_id),
             "page-count": str(prepared.page_count),
         }
-        head: dict[str, Any] | None = None
-        try:
-            head = await self._io(
-                "head_object", Bucket=prepared.bucket, Key=prepared.key
+        if write_id:
+            expected["write-id"] = write_id
+        location = {"Bucket": prepared.bucket, "Key": prepared.key}
+
+        async def existing() -> TextractStagingMetadata:
+            head = await self._io("head_object", **location, ChecksumMode="ENABLED")
+            # User metadata alone cannot establish the bytes currently in S3.
+            if (
+                head.get("ChecksumSHA256") != checksum
+                or head.get("ServerSideEncryption") != "aws:kms"
+                or any(
+                    _metadata_value(head.get("Metadata"), k) != v
+                    for k, v in expected.items()
+                )
+            ):
+                raise TextractSourceStagingError(
+                    "ASYNC_PROVIDER_SOURCE_STAGING_CONFLICT"
+                )
+            if write_id and allow_create:
+                await self._require_unique_version(prepared.key, head.get("VersionId"))
+            return TextractStagingMetadata(
+                prepared.bucket,
+                prepared.key,
+                prepared.content_type,
+                prepared.content_hash,
+                prepared.page_count,
+                reused=True,
+                version_id=head.get("VersionId"),
+                etag=head.get("ETag"),
             )
+
+        try:
+            return await existing()
         except ClientError as exc:
             if not _not_found(exc):
                 raise TextractSourceStagingError(
                     "ASYNC_PROVIDER_STAGING_UNAVAILABLE"
                 ) from exc
-        if head is not None:
-            metadata = head.get("Metadata")
-            if any(
-                _metadata_value(metadata, key) != value
-                for key, value in expected.items()
-            ):
-                raise TextractSourceStagingError(
-                    "ASYNC_PROVIDER_SOURCE_STAGING_CONFLICT"
-                )
-            return TextractStagingMetadata(
-                prepared.bucket,
-                prepared.key,
-                prepared.content_type,
-                prepared.content_hash,
-                prepared.page_count,
-                reused=True,
-            )
-        kwargs = {
-            "Bucket": prepared.bucket,
-            "Key": prepared.key,
-            "Body": prepared.bytes_,
-            "ContentType": prepared.content_type,
-            "ServerSideEncryption": "aws:kms",
-            "SSEKMSKeyId": self.config.kms_key_id,
-            "Metadata": expected,
-            "IfNoneMatch": "*",
-        }
+        if not allow_create:
+            # A prior receipt pins the start to the original generation.
+            raise TextractSourceStagingError("ASYNC_PROVIDER_SOURCE_STAGING_CONFLICT")
+        await before_write()
         try:
-            await self._io("put_object", **kwargs)
+            response = await self._io(
+                "put_object",
+                **location,
+                Body=prepared.bytes_,
+                ContentType=prepared.content_type,
+                ServerSideEncryption="aws:kms",
+                SSEKMSKeyId=self.config.kms_key_id,
+                Metadata=expected,
+                IfNoneMatch="*",
+                ChecksumSHA256=checksum,
+            )
         except ClientError as exc:
-            # A concurrent creator may win the conditional put.  Re-read and
-            # verify its immutable source metadata before reusing it.
-            code = str(exc.response.get("Error", {}).get("Code", ""))
-            if code not in {"PreconditionFailed", "412"}:
+            if str(exc.response.get("Error", {}).get("Code", "")) not in {
+                "PreconditionFailed",
+                "412",
+            }:
                 raise TextractSourceStagingError(
                     "ASYNC_PROVIDER_STAGING_UNAVAILABLE"
                 ) from exc
             try:
-                head = await self._io(
-                    "head_object", Bucket=prepared.bucket, Key=prepared.key
-                )
-            except Exception as head_exc:  # noqa: BLE001
+                return await existing()
+            except ClientError as head_exc:
                 raise TextractSourceStagingError(
                     "ASYNC_PROVIDER_STAGING_UNAVAILABLE"
                 ) from head_exc
-            metadata = head.get("Metadata")
-            if any(
-                _metadata_value(metadata, key) != value
-                for key, value in expected.items()
-            ):
-                raise TextractSourceStagingError(
-                    "ASYNC_PROVIDER_SOURCE_STAGING_CONFLICT"
-                )
-            return TextractStagingMetadata(
-                prepared.bucket,
-                prepared.key,
-                prepared.content_type,
-                prepared.content_hash,
-                prepared.page_count,
-                reused=True,
-            )
         return TextractStagingMetadata(
             prepared.bucket,
             prepared.key,
             prepared.content_type,
             prepared.content_hash,
             prepared.page_count,
+            version_id=response.get("VersionId"),
+            etag=response.get("ETag"),
         )
 
     async def delete(
-        self, *, tenant_id: uuid.UUID | str, provider_attempt_id: uuid.UUID | str
-    ) -> None:
+        self,
+        *,
+        db: AsyncSession,
+        tenant_id: uuid.UUID,
+        provider_attempt_id: uuid.UUID,
+        dry_run: bool = False,
+    ) -> bool:
+        """Delete only the durable PUT generation, never a replacement or a delete marker."""
+        # Lock the actual provider graph before its PUT receipt. The only
+        # nonterminal deletion is the fenced finalisation of a complete result.
+        attempt = ExtractionProviderJobRecord
+        owner = await db.scalar(
+            select(attempt)
+            .where(
+                attempt.id == provider_attempt_id,
+                attempt.tenant_id == tenant_id,
+            )
+            .execution_options(populate_existing=True)
+            .with_for_update()
+        )
+        if owner is None or not (
+            owner.status in _CLEANUP_STATES
+            or (
+                owner.status == "VALIDATING_COMPLETE_RESULT"
+                and owner.response_complete
+                and owner.expected_page_count == owner.observed_page_count
+                and await db.scalar(
+                    select(attempt.id).where(
+                        attempt.id == provider_attempt_id,
+                        attempt.next_reconcile_at > func.clock_timestamp(),
+                    )
+                )
+                is not None
+            )
+        ):
+            raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
+        receipt = ObjectReceipt(STAGE, tenant_id, provider_attempt_id)
+        record = await receipt.read(db)
+        if record is None:
+            raise TextractSourceStagingError("ASYNC_PROVIDER_RECEIPT_MISSING")
+        facts = record.response_payload
+        if (
+            not await receipt_released(db, record)
+            or facts.get("patient") != str(owner.patient_id)
+            or facts.get("document") != str(owner.source_document_id)
+            or record.actor_id != "SYSTEM_PIPELINE"
+        ):
+            raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
+        if facts["state"] == "cleaned":
+            return False
+        if record.response_status != 202:
+            raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
+        if facts["state"] == "stored" and not valid_version(facts.get("version")):
+            raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
         key = deterministic_staging_key(
             tenant_id=tenant_id, provider_attempt_id=provider_attempt_id
         )
+        reserved = facts["state"] == "reserved"
+        if facts["state"] not in ("stored", "reserved") or facts[
+            "location"
+        ] != namespace(f"{self.config.bucket}/{key}"):
+            raise TextractSourceStagingError("ASYNC_PROVIDER_RECEIPT_MISMATCH")
+        await check_erasure_registry(str(owner.patient_id), db)
+        location = {"Bucket": self.config.bucket, "Key": key}
         try:
-            await self._io("delete_object", Bucket=self.config.bucket, Key=key)
+            try:
+                head = await self._io("head_object", **location, ChecksumMode="ENABLED")
+            except ClientError as exc:
+                if not _not_found(exc):
+                    raise
+                if reserved:
+                    # An interrupted PUT may still be in flight.
+                    raise TextractSourceStagingError(
+                        "ASYNC_PROVIDER_CLEANUP_HELD"
+                    ) from exc
+                if facts["version"]:
+                    # A delete marker can mask the exact version we own.
+                    try:
+                        await self._io(
+                            "head_object", **location, VersionId=facts["version"]
+                        )
+                    except ClientError as pinned:
+                        if (
+                            not _not_found(pinned)
+                            and pinned.response.get("Error", {}).get("Code")
+                            != "NoSuchVersion"
+                        ):
+                            raise
+                    else:
+                        raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
+                head = None
+            if head is not None:
+                metadata = head.get("Metadata", {})
+                if (
+                    not facts.get("write_id")
+                    or _metadata_value(metadata, "write-id") != facts["write_id"]
+                    or head.get("ServerSideEncryption") != "aws:kms"
+                    or head.get("ChecksumSHA256")
+                    != base64.b64encode(bytes.fromhex(record.request_hash)).decode()
+                    or _metadata_value(metadata, "source-tenant-id") != str(tenant_id)
+                    or _metadata_value(metadata, "source-document-id")
+                    != facts["document"]
+                    or _metadata_value(metadata, "source-sha256") != record.request_hash
+                    or not valid_version(head.get("VersionId"))
+                    or not isinstance(head.get("ETag"), str)
+                    or not head["ETag"].strip()
+                ):
+                    raise TextractSourceStagingError("ASYNC_PROVIDER_RECEIPT_MISMATCH")
+                location["VersionId"] = head["VersionId"]
+                if not s3_released(
+                    head, await self._io("get_object_retention", **location)
+                ):
+                    raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
+                if reserved:
+                    await self._require_unique_version(key, head.get("VersionId"))
+                    if dry_run:
+                        return True
+                    # Pin a recovered generation before attempting deletion in
+                    # a later sweep. The DELETE acknowledgement can be lost too.
+                    await receipt.mark(
+                        db, "stored", version=head["VersionId"], etag=head.get("ETag")
+                    )
+                    return False
+                if (head.get("VersionId"), head.get("ETag")) != (
+                    facts["version"],
+                    facts["etag"],
+                ):
+                    raise TextractSourceStagingError("ASYNC_PROVIDER_RECEIPT_MISMATCH")
+            if dry_run:
+                return head is not None
+            await receipt.audit(db, "stage_cleanup")
+            if head is not None:
+                await receipt.request_cleanup(db, "stage_cleanup")
+                pinned = await self._io(
+                    "head_object", **location, ChecksumMode="ENABLED"
+                )
+                if any(
+                    pinned.get(field) != head.get(field)
+                    for field in (
+                        "Metadata",
+                        "VersionId",
+                        "ETag",
+                        "ChecksumSHA256",
+                        "ServerSideEncryption",
+                        "SSEKMSKeyId",
+                    )
+                ) or not s3_released(
+                    pinned, await self._io("get_object_retention", **location)
+                ):
+                    raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
+            await check_erasure_registry(str(owner.patient_id), db)
+            if (
+                owner.status == "VALIDATING_COMPLETE_RESULT"
+                and await db.scalar(
+                    select(attempt.id).where(
+                        attempt.id == provider_attempt_id,
+                        attempt.next_reconcile_at > func.clock_timestamp(),
+                    )
+                )
+                is None
+            ):
+                raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
+            if head is not None:
+                response = await self._io("delete_object", **location)
+                if not s3_acknowledged(response, location["VersionId"]):
+                    raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
+            await receipt.mark(db, "cleaned")
+            return head is not None
         except ClientError as exc:
-            if _not_found(exc):
-                return
-            raise TextractSourceStagingError(
-                "ASYNC_PROVIDER_STAGING_CLEANUP_FAILED"
-            ) from exc
-        except TextractSourceStagingError as exc:
             raise TextractSourceStagingError(
                 "ASYNC_PROVIDER_STAGING_CLEANUP_FAILED"
             ) from exc
 
     async def cleanup_terminal_attempts(
-        self, db: AsyncSession, *, batch_size: int = 25
+        self, db: AsyncSession, *, batch_size: int = 25, dry_run: bool = False
     ) -> int:
         if not 1 <= batch_size <= 100:
             raise ValueError("batch_size must be between 1 and 100")
+        attempt = ExtractionProviderJobRecord
+        payload = receipts.c.response_payload
         rows = (
-            (
-                await db.execute(
-                    select(ExtractionProviderJobRecord)
-                    .where(
-                        ExtractionProviderJobRecord.status.in_(
-                            (
-                                "COMPLETE",
-                                "FAILED_RETRYABLE",
-                                "FAILED_TERMINAL",
-                                "PROVIDER_UNREACHABLE_MANUAL_REVIEW",
-                                "SUPERSEDED",
-                            )
+            await db.execute(
+                select(attempt.id, attempt.tenant_id)
+                .join(
+                    receipts,
+                    (receipts.c.idempotency_key == cast(attempt.id, String))
+                    & (receipts.c.tenant_id == cast(attempt.tenant_id, String)),
+                )
+                .where(
+                    receipts.c.operation == STAGE,
+                    payload["state"].astext.in_(("reserved", "stored")),
+                    receipts.c.resource_id == cast(attempt.id, String),
+                    payload["patient"].astext == cast(attempt.patient_id, String),
+                    payload["document"].astext
+                    == cast(attempt.source_document_id, String),
+                    # A provider awaiting manual review might still be using the source.
+                    attempt.status.in_(_CLEANUP_STATES),
+                    attempt.updated_at
+                    <= func.statement_timestamp() - timedelta(minutes=15),
+                )
+                .order_by(payload["last_check"].asc().nulls_first(), attempt.id)
+                .limit(batch_size)
+                .with_for_update(skip_locked=True)
+            )
+        ).all()
+        cleaned = 0
+        for attempt_id, tenant in rows:
+            try:
+                async with db.begin_nested():
+                    cleaned += int(
+                        await self.delete(
+                            db=db,
+                            tenant_id=tenant,
+                            provider_attempt_id=attempt_id,
+                            dry_run=dry_run,
                         )
                     )
-                    .order_by(ExtractionProviderJobRecord.id)
-                    .limit(batch_size)
-                )
-            )
-            .scalars()
-            .all()
-        )
-        cleaned = 0
-        for row in rows:
-            try:
-                await self.delete(tenant_id=row.tenant_id, provider_attempt_id=row.id)
-            except TextractSourceStagingError:
-                continue
-            cleaned += 1
+            except Exception:
+                # A failed audit or malformed receipt cannot starve later batches.
+                if not dry_run:
+                    await ObjectReceipt(STAGE, tenant, attempt_id).defer(db)
         return cleaned
+
+
+def _stage_binding(prepared: PreparedTextractSource) -> dict[str, str]:
+    return {
+        "patient": str(prepared.patient_id),
+        "document": str(prepared.source_document_id),
+        "location": namespace(f"{prepared.bucket}/{prepared.key}"),
+    }
+
+
+async def reserve_staged_source(
+    db: AsyncSession, prepared: PreparedTextractSource
+) -> str:
+    """Persist a one-use write identifier with SUBMITTING, before any S3 PUT."""
+    write_id = uuid.uuid4().hex
+    await ObjectReceipt(STAGE, prepared.tenant_id, prepared.provider_attempt_id).create(
+        db,
+        prepared.content_hash,
+        {**_stage_binding(prepared), "state": "reserved", "write_id": write_id},
+    )
+    return write_id
+
+
+async def read_staged_source(
+    db: AsyncSession, prepared: PreparedTextractSource, *, lock: bool = False
+):
+    receipt = ObjectReceipt(STAGE, prepared.tenant_id, prepared.provider_attempt_id)
+    query = select(receipts).where(*receipt.scope)
+    record = (
+        await db.execute(query.with_for_update() if lock else query)
+    ).one_or_none()
+    if record is None:
+        raise TextractSourceStagingError("ASYNC_PROVIDER_RECEIPT_MISSING")
+    facts = record.response_payload
+    if (
+        record.actor_id != "SYSTEM_PIPELINE"
+        or record.response_status != 202
+        or record.retention_expires_at is not None
+        or facts.get("hold", False) is not False
+        or record.request_hash != prepared.content_hash
+        or facts.get("state") not in ("reserved", "stored")
+        or not re.fullmatch(r"[a-f0-9]{32}", facts.get("write_id", ""))
+        or any(facts.get(k) != v for k, v in _stage_binding(prepared).items())
+    ):
+        raise TextractSourceStagingError("ASYNC_PROVIDER_RECEIPT_MISMATCH")
+    return facts
+
+
+async def record_staged_source(
+    db: AsyncSession, prepared: PreparedTextractSource, staged: TextractStagingMetadata
+) -> None:
+    if staged.version_id in ("", "null") or (not staged.version_id and not staged.etag):
+        raise TextractSourceStagingError("ASYNC_PROVIDER_RECEIPT_MISSING")
+    facts = await read_staged_source(db, prepared, lock=True)
+    if (staged.bucket, staged.key, staged.content_hash) != (
+        prepared.bucket,
+        prepared.key,
+        prepared.content_hash,
+    ):
+        raise TextractSourceStagingError("ASYNC_PROVIDER_RECEIPT_MISMATCH")
+    if facts["state"] == "stored":
+        if (facts["version"], facts["etag"]) != (staged.version_id, staged.etag):
+            raise TextractSourceStagingError("ASYNC_PROVIDER_RECEIPT_MISMATCH")
+        return
+    await ObjectReceipt(STAGE, prepared.tenant_id, prepared.provider_attempt_id).mark(
+        db, "stored", version=staged.version_id, etag=staged.etag
+    )

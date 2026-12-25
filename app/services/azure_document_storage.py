@@ -22,6 +22,7 @@ from app.services.document_storage import (
     DocumentStorage,
     DocumentStorageError,
     StoredDocument,
+    ReserveWrite,
     _aad,
     _key_bytes,
     _patient_aad,
@@ -98,7 +99,9 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
         # Avoid patient/tenant identifiers in cloud object names and HTTP paths.
         return hashlib.sha256((self._prefix + object_key).encode("ascii")).hexdigest() + ".bin"
 
-    def _with_blob(self, object_key: str, operation: Callable[[Any], Any]) -> Any:
+    def _with_blob(
+        self, object_key: str, operation: Callable[[Any], Any], *, recovery: bool = False
+    ) -> Any:
         kwargs = {"client_id": self.client_id} if self.client_id else {}
         # Construct a single-purpose client per operation; no ambient CLI/shared
         # key/SAS fallback, no container creation and no public source URL.
@@ -113,6 +116,11 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
                     properties = container.get_container_properties(logging_enable=False)
                     if properties.public_access is not None:
                         raise DocumentStorageError("Azure document container is not private")
+                    if recovery and (
+                        getattr(properties, "has_legal_hold", None) is not False
+                        or getattr(properties, "has_immutability_policy", None) is not False
+                    ):
+                        raise DocumentStorageError("Azure container retention uncertain")
                     with container.get_blob_client(self._blob_name(object_key)) as blob:
                         return operation(blob)
         except DocumentStorageError:
@@ -122,7 +130,13 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
             raise DocumentStorageError("Azure document storage operation failed") from None
 
     async def _put(
-        self, data: bytes, *, patient_id: str, tenant_id: str | None, mime_type: str
+        self,
+        data: bytes,
+        *,
+        patient_id: str,
+        tenant_id: str | None,
+        mime_type: str,
+        reserve: ReserveWrite | None = None,
     ) -> StoredDocument:
         if not data or len(data) > _MAX_PLAINTEXT:
             raise DocumentStorageError("Unsupported document size")
@@ -132,12 +146,21 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
             nonce, data, self._bound_aad(key, patient_id, tenant_id)
         )
 
-        def upload(blob: Any) -> None:
-            blob.upload_blob(encrypted, overwrite=False, logging_enable=False)
+        if reserve is not None:
+            await reserve(key, hashlib.sha256(encrypted).hexdigest())
 
-        await asyncio.to_thread(self._with_blob, key, upload)
+        def upload(blob: Any) -> Any:
+            return blob.upload_blob(encrypted, overwrite=False, logging_enable=False)
+
+        response = await asyncio.to_thread(self._with_blob, key, upload) or {}
         return StoredDocument(
-            self._prefix + key, hashlib.sha256(data).hexdigest(), len(data), mime_type, key
+            self._prefix + key,
+            hashlib.sha256(data).hexdigest(),
+            len(data),
+            mime_type,
+            key,
+            version_id=response.get("version_id"),
+            etag=response.get("etag"),
         )
 
     async def _get(
@@ -180,9 +203,21 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
         await asyncio.to_thread(self._with_blob, key, delete)
 
     async def put_document(
-        self, data: bytes, *, tenant_id: str, patient_id: str, mime_type: str
+        self,
+        data: bytes,
+        *,
+        tenant_id: str,
+        patient_id: str,
+        mime_type: str,
+        reserve: ReserveWrite | None = None,
     ) -> StoredDocument:
-        return await self._put(data, patient_id=patient_id, tenant_id=tenant_id, mime_type=mime_type)
+        return await self._put(
+            data,
+            patient_id=patient_id,
+            tenant_id=tenant_id,
+            mime_type=mime_type,
+            reserve=reserve,
+        )
 
     async def get_document_bytes(
         self, storage_ref: str, *, tenant_id: str, patient_id: str
@@ -192,7 +227,9 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
     async def delete_document(
         self, storage_ref: str, *, tenant_id: str, patient_id: str
     ) -> None:
-        await self._delete(storage_ref, patient_id=patient_id, tenant_id=tenant_id)
+        self._key_for_ref(storage_ref, self._owner_prefix(patient_id, tenant_id))
+        # A storage reference alone cannot prove the generation or release.
+        raise DocumentStorageError("Provider deletion requires archive recovery")
 
     async def put_patient_document(
         self, data: bytes, *, patient_id: str, mime_type: str

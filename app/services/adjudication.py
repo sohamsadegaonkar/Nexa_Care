@@ -38,6 +38,10 @@ from app.models.pipeline import (
     ExtractionRoutingRecord,
 )
 from app.models.provider_context import ProviderContext
+from app.services.patient_external_record_source_safety import (
+    PatientSourceSafetyError,
+    qualify_patient_source_for_extraction,
+)
 from app.security.audit_context import AuditContext, AuditDomain
 from app.security.document_processing_policy import DocumentProcessingOperation
 from app.security.erasure_registry import (
@@ -437,11 +441,17 @@ async def _revalidate_case_graph(
     ):
         raise AdjudicationError("ADJUDICATION_ACCESS_DENIED")
     job = (
-        await db.execute(select(ExtractionJob).where(ExtractionJob.id == case.job_id))
+        await db.execute(
+            select(ExtractionJob)
+            .execution_options(populate_existing=True)
+            .where(ExtractionJob.id == case.job_id)
+        )
     ).scalar_one_or_none()
     document = (
         await db.execute(
-            select(DocumentStorage).where(DocumentStorage.id == case.source_document_id)
+            select(DocumentStorage)
+            .execution_options(populate_existing=True)
+            .where(DocumentStorage.id == case.source_document_id)
         )
     ).scalar_one_or_none()
     if job is None or document is None:
@@ -470,16 +480,16 @@ async def _revalidate_case_graph(
     else:
         route = (
             await db.execute(
-                select(ExtractionRoutingRecord).where(
-                    ExtractionRoutingRecord.id == case.routing_id
-                )
+                select(ExtractionRoutingRecord)
+                .execution_options(populate_existing=True)
+                .where(ExtractionRoutingRecord.id == case.routing_id)
             )
         ).scalar_one_or_none()
         decision = (
             await db.execute(
-                select(ExtractionDecisionRecord).where(
-                    ExtractionDecisionRecord.id == case.decision_id
-                )
+                select(ExtractionDecisionRecord)
+                .execution_options(populate_existing=True)
+                .where(ExtractionDecisionRecord.id == case.decision_id)
             )
         ).scalar_one_or_none()
         if (
@@ -1326,6 +1336,7 @@ async def read_source_document(
     case_id: uuid.UUID,
     provider: ProviderContext,
     review_session_id: str,
+    reauthenticate: Callable[[], Awaitable[ProviderContext]],
 ) -> tuple[bytes, str]:
     """Return authorized bytes directly; never expose a durable storage reference."""
     _reviewer_role(provider)
@@ -1337,18 +1348,50 @@ async def read_source_document(
     if case is None:
         raise AdjudicationError("ADJUDICATION_CASE_NOT_FOUND")
     _assert_authoritative_session(case, review_session_id)
-    job, document = await _revalidate_case_graph(db, case=case, provider=provider)
-    await _live_access(
-        db,
-        job=job,
-        provider=provider,
-        operation=DocumentProcessingOperation.READ_DOCUMENT_SOURCE,
-    )
-    content = await get_document_storage().get_document_bytes(
-        document.storage_ref,
-        tenant_id=str(case.tenant_id),
-        patient_id=str(case.patient_id),
-    )
+
+    async def authorize() -> DocumentStorage:
+        current = await reauthenticate()
+        job, document = await _revalidate_case_graph(db, case=case, provider=current)
+        await _live_access(
+            db,
+            job=job,
+            provider=current,
+            operation=DocumentProcessingOperation.READ_DOCUMENT_SOURCE,
+        )
+        return document
+
+    document = await authorize()
+    original = (document.id, document.storage_ref)
+    try:
+        content = await get_document_storage().get_document_bytes(
+            document.storage_ref,
+            tenant_id=str(case.tenant_id),
+            patient_id=str(case.patient_id),
+        )
+    except Exception as exc:
+        raise AdjudicationError("ADJUDICATION_SOURCE_UNAVAILABLE") from exc
+    try:
+        decision = await qualify_patient_source_for_extraction(
+            content,
+            mime_type=document.content_type,
+            expected_hash=document.content_hash or "",
+        )
+    except PatientSourceSafetyError as exc:
+        raise AdjudicationError(
+            "ADJUDICATION_SOURCE_UNAVAILABLE"
+            if exc.retryable
+            else "ADJUDICATION_SOURCE_UNSAFE"
+        ) from exc
+    # Session rotation or quarantine during a scan invalidates the earlier decision.
+    await db.refresh(case, with_for_update=True)
+    _assert_authoritative_session(case, review_session_id)
+    current_document = await authorize()
+    if (
+        (current_document.id, current_document.storage_ref) != original
+        or current_document.content_hash != decision.content_hash
+        or current_document.content_type != decision.mime_type
+    ):
+        raise AdjudicationError("ADJUDICATION_BINDING_MISMATCH")
     await enqueue_audit_event(
         db,
         audit_context=_audit_context(case.tenant_id),

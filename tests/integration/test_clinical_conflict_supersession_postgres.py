@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
+import base64
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from tests.helpers.provider_source import PDF, PDF_HASH, scanner_patch, synthetic_pdf
 from fastapi import BackgroundTasks, HTTPException, UploadFile
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -60,7 +61,8 @@ from app.services import pipeline_orchestrator
 from app.security.document_processing_policy import DocumentProcessingOperation
 from app.security.erasure_registry import ErasureRegistryUnavailable
 from app.services.crypto_kms import EncryptedField
-from app.services.document_storage import StoredDocument
+from app.services.document_storage import LocalEncryptedDocumentStorage
+from app.core.config import DocumentStorageConfig
 from app.services.clinical_evidence_integrity import (
     ClinicalEvidenceIntegrityError,
     SourceRelationType,
@@ -398,7 +400,7 @@ async def test_scenario_9_production_orchestrator_persists_exact_conflict() -> N
             algorithm="AES-256-GCM",
         )
 
-    storage = SimpleNamespace(get_document_bytes=AsyncMock(return_value=b"synthetic"))
+    storage = SimpleNamespace(get_document_bytes=AsyncMock(return_value=PDF))
     # The first controlled fault represents partial synthetic value A that is
     # never returned across the trusted boundary.  Only the complete Y result
     # below is permitted to become durable clinical evidence.
@@ -427,7 +429,12 @@ async def test_scenario_9_production_orchestrator_persists_exact_conflict() -> N
     try:
         async with factory() as db:
             await _seed_identity_graph(db, tenant=tenant, patient=patient)
-            db.add(_document(tenant=tenant, patient=patient, document_id=document_id))
+            document = _document(
+                tenant=tenant, patient=patient, document_id=document_id
+            )
+            document.content_hash = PDF_HASH
+            document.size = len(PDF)
+            db.add(document)
             db.add(job)
             await db.commit()
 
@@ -467,10 +474,7 @@ async def test_scenario_9_production_orchestrator_persists_exact_conflict() -> N
                     "validate_live_document_processing_request",
                     AsyncMock(return_value=_live_capability()),
                 ),
-                patch(
-                    "app.services.pipeline_orchestrator.append_audit_log_or_503",
-                    AsyncMock(return_value=True),
-                ),
+                scanner_patch(),
             ):
                 first_result = await pipeline_orchestrator.process_extraction_job(
                     str(job.id), db
@@ -509,6 +513,9 @@ async def test_scenario_9_production_orchestrator_persists_exact_conflict() -> N
                         )
                     )
                 ).scalar_one() == 0
+                retry = await db.get(ExtractionJob, job.id)
+                retry.completed_at -= timedelta(minutes=10)
+                await db.commit()
                 result = await pipeline_orchestrator.process_extraction_job(
                     str(job.id), db
                 )
@@ -653,16 +660,13 @@ async def test_scenario_11_local_invalid_document_creates_no_clinical_graph() ->
                     "app.services.pipeline_orchestrator.get_document_extraction_config",
                     return_value=provider.config,
                 ),
-                patch(
-                    "app.services.pipeline_orchestrator.append_audit_log_or_503",
-                    AsyncMock(return_value=True),
-                ),
+                scanner_patch(),
             ):
                 result = await pipeline_orchestrator.process_extraction_job(
                     str(job.id), db
                 )
-            assert result["status"] == "extraction_failed_terminal"
-            assert result["error_code"] == "INVALID_DOCUMENT"
+            assert result["status"] == "quarantined"
+            assert result["error_code"] == "SOURCE_SIZE_POLICY_REJECTED"
             assert result["retryable"] is False
             assert client.analyze_document.call_count == 0
 
@@ -1715,7 +1719,9 @@ async def test_concurrent_commit_and_supersession_use_one_case_lock_order() -> N
 
 
 @pytest.mark.asyncio
-async def test_scenario_23_production_upload_revalidates_related_source() -> None:
+async def test_scenario_23_production_upload_revalidates_related_source(
+    tmp_path,
+) -> None:
     engine = create_async_engine(_url())
     factory = async_sessionmaker(engine, expire_on_commit=False)
     tenant, patient, related_id, unauthorized_id = (uuid.uuid4() for _ in range(4))
@@ -1726,24 +1732,14 @@ async def test_scenario_23_production_upload_revalidates_related_source() -> Non
         allowed_operations={DocumentProcessingOperation.UPLOAD_DOCUMENT.value},
     )
 
-    class _Storage:
-        def __init__(self) -> None:
-            self.deleted: list[str] = []
-
-        async def put_document(self, data, *, tenant_id, patient_id, mime_type):
-            digest = hashlib.sha256(data).hexdigest()
-            return StoredDocument(
-                storage_ref=f"synthetic://{digest}",
-                content_hash=digest,
-                size=len(data),
-                mime_type=mime_type,
-                object_key=digest,
-            )
-
-        async def delete_document(self, storage_ref, *, tenant_id, patient_id):
-            self.deleted.append(storage_ref)
-
-    storage = _Storage()
+    storage = LocalEncryptedDocumentStorage(
+        DocumentStorageConfig(
+            provider="local",
+            environment="test",
+            local_root=tmp_path,
+            encryption_key=base64.urlsafe_b64encode(b"s" * 32).decode(),
+        )
+    )
 
     async def upload(db, *, related: uuid.UUID, suffix: bytes):
         return await upload_pipeline_document(
@@ -1751,7 +1747,7 @@ async def test_scenario_23_production_upload_revalidates_related_source() -> Non
             background_tasks=BackgroundTasks(),
             patient_id=patient,
             file=UploadFile(
-                file=BytesIO(b"%PDF-1.7\n" + suffix),
+                file=BytesIO(synthetic_pdf(suffix.decode())),
                 filename="synthetic.pdf",
                 headers=Headers({"content-type": "application/pdf"}),
             ),
@@ -1815,9 +1811,10 @@ async def test_scenario_23_production_upload_revalidates_related_source() -> Non
                 "app.api.v2.pipeline_routes.get_document_storage",
                 return_value=storage,
             ),
+            scanner_patch(),
             patch(
-                "app.api.v2.pipeline_routes.append_audit_log_or_503",
-                AsyncMock(return_value=True),
+                "app.api.v2.pipeline_routes.enforce_current_clinical_capability",
+                AsyncMock(return_value=provider),
             ),
             patch(
                 "app.api.v2.pipeline_routes.current_audit_context",
@@ -1849,6 +1846,8 @@ async def test_scenario_23_production_upload_revalidates_related_source() -> Non
                 response = await upload(db, related=related_id, suffix=b"authorized")
                 assert response["status"] == "extraction_pending"
                 assert response["duplicate"] is False
+                accepted_objects = list(tmp_path.rglob("*.bin"))
+                assert len(accepted_objects) == 1
 
             async with factory() as db:
                 with pytest.raises(HTTPException) as failure:
@@ -1873,10 +1872,23 @@ async def test_scenario_23_production_upload_revalidates_related_source() -> Non
             )
             assert len(relations) == 1
             assert relations[0].related_document_id == related_id
-            assert len(storage.deleted) == 1
+            assert list(tmp_path.rglob("*.bin")) == accepted_objects
+            recovery = await db.scalars(
+                text("""SELECT event_type FROM public.audit_outbox
+                        WHERE tenant_id=:tenant AND event_type IN
+                            ('PROVIDER_OBJECT_RECOVERY', 'PROVIDER_OBJECT_RECOVERY_REQUESTED')
+                        ORDER BY event_type"""),
+                {"tenant": str(tenant)},
+            )
+            assert list(recovery) == [
+                "PROVIDER_OBJECT_RECOVERY",
+                "PROVIDER_OBJECT_RECOVERY_REQUESTED",
+            ]
             await db.execute(
-                text("DELETE FROM public.audit_outbox WHERE patient_id = :patient"),
-                {"patient": str(patient)},
+                text("""DELETE FROM public.audit_outbox WHERE patient_id = :patient
+                        OR (tenant_id = :tenant AND event_type IN
+                            ('PROVIDER_OBJECT_RECOVERY', 'PROVIDER_OBJECT_RECOVERY_REQUESTED'))"""),
+                {"patient": str(patient), "tenant": str(tenant)},
             )
             await db.commit()
     finally:

@@ -60,6 +60,7 @@ interface VitalEntry {
 }
 
 interface MedicationEntry {
+  prescribed_at?: string | null
   name: string
   dosage: string
   frequency: string
@@ -103,11 +104,12 @@ interface PatientSummary {
   }
   clinical_summary: {
     blood_group?: string
-    allergies: string[]
+    allergies?: string[]
+    emergencyCategories?: string[]
     chronic_conditions: string[]
     active_conditions?: string[]
-    active_medications: MedicationEntry[]
-    current_medications?: MedicationEntry[]
+    medication_history?: MedicationEntry[]
+    medication_history_has_more?: boolean
     latest_vitals: VitalEntry[]
     recent_labs?: LabResultEntry[]
   }
@@ -242,7 +244,13 @@ function ProvenanceBadge({
         color="$gray10"
         fontSize={11}
       >
-        Manual entry
+        {source === 'human_adjudicated'
+          ? 'Human reviewed'
+          : source === 'patient_import' || source === 'patient_uploaded'
+            ? 'Patient imported'
+            : source === 'unknown'
+              ? 'Origin unknown'
+              : source === 'clinician_recorded' ? 'Clinician recorded' : 'Manual entry'}
       </Text>
     </Card>
   )
@@ -260,7 +268,6 @@ function mapEmergencySummary(data: EmergencySummaryResponse): PatientSummary {
   const categories = data.categories ?? {}
 
   const allergiesCat = categories['allergies']
-  const medsCat = categories['active_medications']
   const vitalsCat = categories['vitals']
   const labsCat = categories['lab_results']
   const bloodGroupCat = categories['blood_group']
@@ -273,16 +280,11 @@ function mapEmergencySummary(data: EmergencySummaryResponse): PatientSummary {
       // exists on the backend -- otherwise it must stay absent, never a
       // fabricated/default value.
       blood_group: bloodGroupCat?.verified ? String(bloodGroupCat.value ?? '') : undefined,
-      allergies: ((allergiesCat?.items as any[]) ?? []).map((a) => `${a.allergen} (${a.severity})`),
+      emergencyCategories: Object.keys(categories),
+      allergies: allergiesCat?.items?.map((a) => `${a.allergen} (${a.severity})`),
       chronic_conditions: [],
-      active_medications: ((medsCat?.items as any[]) ?? []).map((m) => ({
-        name: m.name,
-        dosage: m.strength,
-        frequency: m.frequency,
-        source: m.source,
-        confidence: m.confidence,
-        verified: m.verified,
-      })),
+      // Never promote an older server's prescription rows into confirmed use.
+      medication_history: [],
       latest_vitals: ((vitalsCat?.items as any[]) ?? []).map((v) => ({
         type: v.type,
         value: v.value,
@@ -327,6 +329,13 @@ export function PatientRecordViewerScreen() {
   const [summary, setSummary] = useState<PatientSummary | null>(null)
   const [timeline, setTimeline] = useState<TimelineEntry[]>([])
   const [timelineUnavailable, setTimelineUnavailable] = useState(false)
+  const nextCursorRef = useRef<string | null>(null)
+  const [paging, setPaging] = useState(false)
+  const [pageError, setPageError] = useState(false)
+  // Only keep the displayed page and the previous cursor positions in memory.
+  const positions = useRef<string[]>([])
+  const generation = useRef(0)
+  const [loadedGrant, setLoadedGrant] = useState<typeof accessGrant | null>(null)
   const consentValidation: ConsentValidation | null = useMemo(
     () =>
       accessGrant
@@ -371,10 +380,23 @@ export function PatientRecordViewerScreen() {
 
   // ── Fetch patient record ──────────────────────────────────────────────
 
-  const fetchRecord = useCallback(async () => {
+  const clearRecord = useCallback(() => {
+    generation.current += 1
+    fetchInFlightRef.current = false
+    positions.current = []
+    setLoadedGrant(null)
+    setSummary(null)
+    setTimeline([])
+    setTimelineUnavailable(false)
+    nextCursorRef.current = null
+    setPaging(false)
+    setPageError(false)
+  }, [])
+
+  const fetchRecord = useCallback(async (direction?: 'older' | 'newer') => {
     if (fetchInFlightRef.current) return
 
-    if (!patientId || !accessGrant || accessGrant.patientId !== patientId || !hospitalId) {
+    if (!isAuthenticated || !patientId || !accessGrant || !hospitalId) {
       setError(
         'Approved access is no longer available. Return to consent history and securely reclaim access.'
       )
@@ -382,11 +404,30 @@ export function PatientRecordViewerScreen() {
       return
     }
 
+    if (direction && isBreakGlassGrant(accessGrant.purpose)) return
+    if (direction === 'older' && !nextCursorRef.current) return
+    if (direction === 'newer' && !positions.current.length) return
+    const epoch = generation.current
+    const expires = Date.parse(accessGrant.expiresAt)
+    const current = () => {
+      if (epoch !== generation.current) return false
+      if (Date.now() < expires) return true
+      clearRecord()
+      clearAccessGrant()
+      setViewerState('expired')
+      return false
+    }
+    if (!current()) return
     fetchInFlightRef.current = true
+    setPaging(true)
+    if (direction) setPageError(false)
 
     try {
       if (isBreakGlassGrant(accessGrant.purpose)) {
         const data = await NexaApiClient.getEmergencySummary(patientId, accessGrant.consentToken)
+        if (data.patient_id !== patientId) throw new Error('Record identity mismatch')
+        if (!current()) return
+        setLoadedGrant(accessGrant)
         setSummary(mapEmergencySummary(data))
         setTimeline([]) // Emergency summary has no timeline; the routine timeline endpoint rejects break-glass tokens.
         setTimelineUnavailable(false)
@@ -400,15 +441,19 @@ export function PatientRecordViewerScreen() {
         hospitalId,
         'clinical_summary'
       )) as any
+      if (!current()) return
+      if (data.patient_id !== patientId) throw new Error('Record identity mismatch')
       const mapped: PatientSummary = {
         patient_id: data.patient_id,
         pii: { patient_name: data.pii?.patient_name ?? 'Unknown', phone: data.pii?.phone ?? '' },
         clinical_summary: {
           blood_group: data.clinical_summary?.blood_group,
-          allergies: data.clinical_summary?.allergies ?? (data as any).allergies ?? [],
+          allergies: data.clinical_summary?.allergies ?? data.allergies,
           chronic_conditions: data.clinical_summary?.chronic_conditions ?? [],
-          active_medications:
-            data.clinical_summary?.active_medications ?? (data as any).medications ?? [],
+          medication_history: data.clinical_summary?.medication_history ??
+            data.clinical_summary?.active_medications ?? data.clinical_summary?.current_medications ??
+            data.medications,
+          medication_history_has_more: data.clinical_summary?.medication_history_has_more,
           latest_vitals: data.clinical_summary?.latest_vitals ?? (data as any).vitals ?? [],
           recent_labs: data.clinical_summary?.recent_labs ?? [],
         },
@@ -423,36 +468,60 @@ export function PatientRecordViewerScreen() {
           ['clinical', 'full', 'clinical_record', 'timeline_view'].includes(scope)
         ) ?? false
 
-      setTimeline([])
-      setTimelineUnavailable(false)
       if (scopeAllowsTimeline) {
+        const history = positions.current
+        const target = direction === 'older'
+          ? [...history, nextCursorRef.current!]
+          : direction === 'newer' ? history.slice(0, -1) : history
+        const cursor = target[target.length - 1]
         try {
-          const tlData = (await NexaApiClient.getPatientTimeline(
-            patientId,
-            accessGrant.consentToken,
-            hospitalId
-          )) as any
-          setTimeline(tlData?.events ?? [])
+          const tlData = cursor
+            ? await NexaApiClient.getPatientTimeline(
+                patientId, accessGrant.consentToken, hospitalId, 20, cursor
+              )
+            : await NexaApiClient.getPatientTimeline(
+                patientId, accessGrant.consentToken, hospitalId
+              )
+          if (!current()) return
+          if (tlData.patient_id !== patientId || !Array.isArray(tlData.events) ||
+              (tlData.next_cursor !== null && (!tlData.next_cursor ||
+               typeof tlData.next_cursor !== 'string' || target.includes(tlData.next_cursor)))) {
+            throw new Error('Invalid timeline page')
+          }
+          positions.current = target
+          setTimeline(tlData.events)
+          nextCursorRef.current = tlData.next_cursor
+          setTimelineUnavailable(false)
+          if (direction) setPageError(false)
         } catch (timelineError) {
+          if (!current()) return
           // A revoked or invalid capability is terminal even if the summary
           // was fetched just before it. Never keep showing previously read PHI.
           if (
             timelineError instanceof ApiError &&
-            (timelineError.status === 401 || timelineError.status === 403)
+            [401, 403, 410].includes(timelineError.status)
           ) {
             throw timelineError
           }
-          // A transient timeline failure is not evidence of an empty history.
-          setTimelineUnavailable(true)
+          if (direction) {
+            // Leave the current page and cursor intact for a retry.
+            setPageError(true)
+          } else {
+            setTimeline([])
+            setTimelineUnavailable(true)
+          }
         }
       }
 
+      setLoadedGrant(accessGrant)
       setViewerState('active')
     } catch (caught) {
+      if (!current()) return
       const terminalAccessFailure =
-        caught instanceof ApiError && (caught.status === 401 || caught.status === 403)
+        caught instanceof ApiError && [401, 403, 410].includes(caught.status)
 
       if (terminalAccessFailure) {
+        clearRecord()
         clearAccessGrant()
         setError('Approved access is no longer valid. Request or reclaim access again.')
       } else {
@@ -463,13 +532,22 @@ export function PatientRecordViewerScreen() {
 
       setViewerState('error')
     } finally {
-      fetchInFlightRef.current = false
+      if (epoch === generation.current) {
+        fetchInFlightRef.current = false
+        setPaging(false)
+      }
     }
-  }, [accessGrant, clearAccessGrant, hospitalId, patientId, consentValidation?.scope])
+  }, [accessGrant, clearAccessGrant, clearRecord, hospitalId, patientId, isAuthenticated, consentValidation?.scope])
 
   useEffect(() => {
-    fetchRecord()
-  }, [fetchRecord])
+    clearRecord()
+    setViewerState('loading')
+    void fetchRecord()
+    return () => {
+      generation.current += 1
+      fetchInFlightRef.current = false
+    }
+  }, [clearRecord, fetchRecord])
 
   useEffect(() => {
     if (!accessGrant) return
@@ -479,32 +557,31 @@ export function PatientRecordViewerScreen() {
     )
     setSecondsRemaining(remaining)
     if (remaining <= 0) {
+      clearRecord()
       clearAccessGrant()
       setViewerState('expired')
     }
-  }, [accessGrant, clearAccessGrant])
+  }, [accessGrant, clearAccessGrant, clearRecord])
 
   // ── Consent expiry countdown ──────────────────────────────────────────
 
   useEffect(() => {
-    if (viewerState !== 'active' || secondsRemaining === null) return
+    if (viewerState !== 'active' || !accessGrant) return
+    const expires = Date.parse(accessGrant.expiresAt)
     expiryTimerRef.current = setInterval(() => {
-      setSecondsRemaining((prev) => {
-        if (prev === null || prev <= 1) {
-          clearAccessGrant()
-          setViewerState('expired')
-          return 0
-        }
-        return prev - 1
-      })
+      const remaining = Math.max(0, Math.floor((expires - Date.now()) / 1000))
+      setSecondsRemaining(remaining)
+      if (!remaining) {
+        clearRecord()
+        clearAccessGrant()
+        setViewerState('expired')
+      }
     }, 1000)
     return () => {
-      if (expiryTimerRef.current) {
-        clearInterval(expiryTimerRef.current)
-        expiryTimerRef.current = null
-      }
+      if (expiryTimerRef.current) clearInterval(expiryTimerRef.current)
+      expiryTimerRef.current = null
     }
-  }, [clearAccessGrant, viewerState, secondsRemaining !== null])
+  }, [accessGrant, clearAccessGrant, clearRecord, viewerState])
 
   // ── Periodic consent revalidation (every 10 seconds) ──────────────────
 
@@ -688,21 +765,21 @@ export function PatientRecordViewerScreen() {
     )
   }
 
-  if (!summary) return null
+  if (!summary || !accessGrant || loadedGrant !== accessGrant) return null
 
-  const allergies = summary.clinical_summary?.allergies ?? []
+  const emergency = isBreakGlassGrant(accessGrant.purpose)
+  const granted = summary.clinical_summary.emergencyCategories ?? []
+  const allergyData = summary.clinical_summary.allergies
+  const allergies = Array.isArray(allergyData) ? allergyData : []
   const vitals = summary.clinical_summary?.latest_vitals ?? []
-  const medications =
-    summary.clinical_summary?.active_medications ??
-    summary.clinical_summary?.current_medications ??
-    []
+  const medications = summary.clinical_summary.medication_history
   const labs = summary.clinical_summary?.recent_labs ?? []
   const conditions =
     summary.clinical_summary?.chronic_conditions ??
     summary.clinical_summary?.active_conditions ??
     []
 
-  const allergiesInScope =
+  const allergiesInScope = emergency ? granted.includes('allergies') :
     consentValidation?.scope?.some((scope) =>
       ['clinical', 'full', 'allergies', 'clinical_record', 'patient_summary'].includes(scope)
     ) ?? false
@@ -720,7 +797,13 @@ export function PatientRecordViewerScreen() {
     { key: 'access', label: 'Access Status', icon: <ShieldCheck size={16} /> },
   ]
 
-  const visibleTabs = tabs.filter((t) => availableTabs.includes(t.key))
+  const visibleTabs = tabs.filter(({ key }) => {
+    if (!availableTabs.includes(key)) return false
+    if (!emergency) return true
+    if (key === 'prescriptions') return granted.includes('active_medications')
+    if (key === 'allergies') return allergiesInScope
+    return true
+  })
 
   return (
     <ScrollView>
@@ -851,6 +934,9 @@ export function PatientRecordViewerScreen() {
         )}
 
         {/* Allergies banner — visible when in scope */}
+        {allergiesInScope && !Array.isArray(allergyData) && (
+          <Paragraph color="$nexaDanger">Allergy information unavailable.</Paragraph>
+        )}
         {allergiesInScope && allergies.length > 0 && (
           <Card
             backgroundColor="$nexaDangerSoft"
@@ -868,6 +954,7 @@ export function PatientRecordViewerScreen() {
                 color="$nexaDanger"
               />
               <Text
+                flex={1}
                 color="$nexaDanger"
                 fontSize={14}
                 fontWeight="800"
@@ -1017,9 +1104,9 @@ export function PatientRecordViewerScreen() {
                   flexWrap="wrap"
                   gap="$2"
                 >
-                  {allergies.map((a) => (
+                  {allergies.map((a, index) => (
                     <Card
-                      key={a}
+                      key={index}
                       backgroundColor="$red3"
                       borderRadius="$2"
                       padding="$2"
@@ -1097,16 +1184,25 @@ export function PatientRecordViewerScreen() {
           </YStack>
         )}
 
-        {activeTab === 'prescriptions' && (
+        {activeTab === 'prescriptions' && visibleTabs.some(t => t.key === 'prescriptions') && (
           <YStack gap="$3">
             <Paragraph
               color="$color11"
               fontWeight="700"
             >
-              Active Medications
+              Current medication use is unconfirmed.
             </Paragraph>
-            {medications.length === 0 ? (
-              <Paragraph color="$color11">No active medications.</Paragraph>
+            {!emergency && (
+              <Paragraph color="$color11">
+                {summary.clinical_summary.medication_history_has_more
+                  ? 'Medication history · Latest 10 entries. See Timeline for older entries.'
+                  : 'Medication history'}
+              </Paragraph>
+            )}
+            {emergency ? null : !Array.isArray(medications) ? (
+              <Paragraph color="$color11">Medication history unavailable.</Paragraph>
+            ) : medications.length === 0 ? (
+              <Paragraph color="$color11">No medication history recorded.</Paragraph>
             ) : (
               medications.map((m, i) => (
                 <XStack
@@ -1115,6 +1211,7 @@ export function PatientRecordViewerScreen() {
                   borderRadius="$3"
                   padding="$3"
                   gap="$4"
+                  flexWrap="wrap"
                   alignItems="center"
                 >
                   <Text
@@ -1126,6 +1223,7 @@ export function PatientRecordViewerScreen() {
                   <Text color="$color11">
                     {m.dosage} · {m.frequency}
                   </Text>
+                  {m.prescribed_at && <Text color="$color10">{m.prescribed_at.slice(0, 10)}</Text>}
                   <ProvenanceBadge
                     confidence={m.confidence}
                     source={m.source}
@@ -1214,7 +1312,7 @@ export function PatientRecordViewerScreen() {
           </YStack>
         )}
 
-        {activeTab === 'allergies' && (
+        {activeTab === 'allergies' && allergiesInScope && (
           <YStack gap="$3">
             <Card
               backgroundColor="$red2"
@@ -1247,16 +1345,16 @@ export function PatientRecordViewerScreen() {
                 values must be verified by a clinician before use in treatment decisions.
               </Text>
             </Card>
-            {allergies.length === 0 ? (
+            {!Array.isArray(allergyData) ? null : allergies.length === 0 ? (
               <Paragraph color="$color11">No allergy information recorded in available Nexa Care records.</Paragraph>
             ) : (
               <XStack
                 flexWrap="wrap"
                 gap="$2"
               >
-                {allergies.map((a) => (
+                {allergies.map((a, index) => (
                   <Card
-                    key={a}
+                    key={index}
                     backgroundColor="$red3"
                     borderRadius="$2"
                     padding="$3"
@@ -1306,6 +1404,7 @@ export function PatientRecordViewerScreen() {
               consentToken={accessGrant?.consentToken ?? ''}
               hospitalId={hospitalId}
               onAuthorizationFailure={() => {
+                clearRecord()
                 clearAccessGrant()
                 setError('Consent is no longer valid. Request or reclaim access again.')
                 setViewerState('error')
@@ -1330,9 +1429,9 @@ export function PatientRecordViewerScreen() {
             ) : timeline.length === 0 ? (
               <Paragraph color="$color11">No timeline events recorded in the available history.</Paragraph>
             ) : (
-              timeline.map((t) => (
+              timeline.map((t, index) => (
                 <YStack
-                  key={t.event_id}
+                  key={`${t.event_type}-${t.event_id}-${index}`}
                   backgroundColor="$color2"
                   borderRadius="$3"
                   padding="$3"
@@ -1404,6 +1503,27 @@ export function PatientRecordViewerScreen() {
                   )}
                 </YStack>
               ))
+            )}
+            {pageError && (
+              <Paragraph color="$orange10">
+                Could not load that page. The current page is unchanged. Try again.
+              </Paragraph>
+            )}
+            {timelineUnavailable ? (
+              <Button onPress={() => void fetchRecord()} disabled={paging}>Retry timeline</Button>
+            ) : (
+              <XStack gap="$3" flexWrap="wrap">
+                {positions.current.length > 0 && (
+                  <Button onPress={() => void fetchRecord('newer')} disabled={paging}>
+                    Newer events
+                  </Button>
+                )}
+                {nextCursorRef.current && (
+                  <Button onPress={() => void fetchRecord('older')} disabled={paging}>
+                    Older events
+                  </Button>
+                )}
+              </XStack>
             )}
           </YStack>
         )}

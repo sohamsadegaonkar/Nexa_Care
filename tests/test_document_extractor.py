@@ -143,16 +143,24 @@ async def test_remote_provider_validates_response_schema():
 
 
 @pytest.mark.asyncio
-async def test_timeout_is_retryable_and_never_returns_clinical_output():
+@pytest.mark.parametrize(
+    "failure",
+    [httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, 408, 502],
+)
+async def test_ambiguous_dispatch_never_reposts_or_returns_clinical_output(failure):
     client = AsyncMock()
-    client.post.side_effect = httpx.ReadTimeout("timeout")
+    if isinstance(failure, int):
+        client.post.return_value = Mock(status_code=failure)
+    else:
+        client.post.side_effect = failure("synthetic")
     with patch("app.ai.extractor.asyncio.sleep", new=AsyncMock()):
         with pytest.raises(RetryableDocumentExtractionError) as exc:
             await RemoteExtractionProvider(remote_config(), client).extract_bytes(
                 b"%PDF-1.7", mime_type="application/pdf", request_id="req-timeout"
             )
     assert exc.value.error_code == "EXTRACTION_UPSTREAM_RETRYABLE"
-    assert client.post.await_count == 2
+    assert client.post.await_count == 1
+    assert client.post.await_args.kwargs["headers"]["Idempotency-Key"] == "req-timeout"
 
 
 @pytest.mark.asyncio
@@ -424,3 +432,63 @@ async def test_textract_logs_neither_extracted_value_nor_provider_payload(caplog
 def test_extractor_does_not_import_local_ml():
     assert "torch" not in sys.modules
     assert "transformers" not in sys.modules
+
+
+@pytest.mark.parametrize("adapter", ["remote", "aws_textract"])
+async def test_provider_retry_cannot_reuse_authority_after_revocation(adapter):
+    from app.core.document_processing_gate import DelegatedClinicalTrustError
+    from tests.helpers.provider_source import PDF
+
+    guard = AsyncMock(side_effect=DelegatedClinicalTrustError("PROFESSIONAL_SUSPENDED"))
+    if adapter == "remote":
+        client = AsyncMock()
+        client.post.return_value = Mock(status_code=429)
+        provider = RemoteExtractionProvider(remote_config(), client)
+        submit = client.post
+    else:
+        client = Mock()
+        client.analyze_document.side_effect = ClientError(
+            {"Error": {"Code": "ThrottlingException"}}, "AnalyzeDocument"
+        )
+        provider = AwsTextractExtractionProvider(
+            textract_config(max_attempts=2), client
+        )
+        submit = client.analyze_document
+    with (
+        patch("app.ai.extractor.asyncio.sleep", AsyncMock()),
+        pytest.raises(DelegatedClinicalTrustError, match="PROFESSIONAL_SUSPENDED"),
+    ):
+        await provider.extract_bytes(
+            PDF, mime_type="application/pdf", request_id="synthetic", before_retry=guard
+        )
+    guard.assert_awaited_once()
+    assert submit.call_count == 1
+
+
+async def test_delayed_textract_success_after_timeout_is_never_resubmitted():
+    import asyncio
+    import threading
+
+    done = threading.Event()
+    release = threading.Event()
+
+    def slow(**kwargs):
+        release.wait(timeout=3)
+        done.set()
+        return textract_response()
+
+    client = Mock()
+    client.analyze_document.side_effect = slow
+    provider = AwsTextractExtractionProvider(
+        textract_config(timeout_seconds=0.05, max_attempts=3), client
+    )
+    try:
+        with pytest.raises(ProviderTimeoutError) as timeout:
+            await provider.extract_bytes(
+                b"synthetic", mime_type="image/png", request_id="synthetic"
+            )
+        assert len(timeout.value.provider_attempt_traces) == 1
+    finally:
+        release.set()
+    assert await asyncio.to_thread(done.wait, 2)
+    client.analyze_document.assert_called_once()

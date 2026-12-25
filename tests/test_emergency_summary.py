@@ -299,7 +299,7 @@ class TestEmergencySummaryRoute(unittest.TestCase):
             ),
             patch(
                 "app.api.v2.patient_routes.append_audit_log_or_503",
-                AsyncMock(return_value=True),
+                AsyncMock(return_value=None),
             ) as mock_audit,
         ):
             result = run(

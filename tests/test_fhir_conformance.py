@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
@@ -292,7 +293,7 @@ def test_export_route_fails_closed_before_audit_on_conformance_error() -> None:
             asyncio.run(
                 export_fhir_bundle(
                     patient_id,
-                    provider=object(),  # unused before conformance gate
+                    provider=SimpleNamespace(actor_uid=str(uuid.uuid4())),
                     _=object(),
                     db=object(),
                 )

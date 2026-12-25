@@ -16,7 +16,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 import boto3
@@ -94,6 +94,10 @@ class RetryableDocumentExtractionError(DocumentExtractionError):
 
 class InvalidDocumentError(DocumentExtractionError):
     error_code = "INVALID_DOCUMENT"
+
+
+class ProviderConnectionError(RetryableDocumentExtractionError):
+    """HTTP transport confirmed it could not establish a connection."""
 
 
 class ProviderTimeoutError(RetryableDocumentExtractionError):
@@ -278,12 +282,20 @@ class RemoteExtractionProvider(ExtractionProvider):
         self._client = client
 
     async def extract_bytes(
-        self, document_bytes: bytes, *, mime_type: str, request_id: str
+        self,
+        document_bytes: bytes,
+        *,
+        mime_type: str,
+        request_id: str,
+        before_retry: Callable[[], Awaitable[None]] | None = None,
     ) -> ExtractionProviderResult:
         started = time.perf_counter()
         last_error: DocumentExtractionError | None = None
         traces: list[ProviderAttemptTrace] = []
         for attempt in range(1, self.config.provider_max_attempts + 1):
+            if attempt > 1 and before_retry is not None:
+                await before_retry()
+            response = None
             try:
                 client = self._client or httpx.AsyncClient(
                     timeout=self.config.timeout_seconds
@@ -295,6 +307,7 @@ class RemoteExtractionProvider(ExtractionProvider):
                         headers={
                             "Authorization": f"Bearer {self.config.api_key}",
                             "X-Request-Id": request_id,
+                            "Idempotency-Key": request_id,
                         },
                         files={"document": ("document", document_bytes, mime_type)},
                     )
@@ -374,9 +387,12 @@ class RemoteExtractionProvider(ExtractionProvider):
                 )
                 return result
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
-                last_error = RetryableDocumentExtractionError(
-                    "Extraction provider network failure"
+                failure = (
+                    ProviderConnectionError
+                    if response is None and isinstance(exc, httpx.ConnectError)
+                    else RetryableDocumentExtractionError
                 )
+                last_error = failure("Extraction provider network failure")
                 last_error.__cause__ = exc
                 traces.append(
                     _trace(
@@ -427,6 +443,11 @@ class RemoteExtractionProvider(ExtractionProvider):
                     provider_attempt_traces=tuple(traces),
                 ) from exc
 
+            # A missing response does not establish that the POST was rejected.
+            if not isinstance(last_error, ProviderConnectionError) and (
+                last_error is None or last_error.upstream_status != 429
+            ):
+                break
             if attempt < self.config.provider_max_attempts:
                 delay = min(4.0, 0.25 * (2 ** (attempt - 1))) + random.uniform(0, 0.2)
                 await asyncio.sleep(delay)
@@ -437,7 +458,7 @@ class RemoteExtractionProvider(ExtractionProvider):
                 {
                     "event": "document_extraction_retry_exhausted",
                     "request_id": request_id,
-                    "attempt_count": self.config.provider_max_attempts,
+                    "attempt_count": attempt,
                     "error_code": last_error.error_code,
                     "upstream_status": last_error.upstream_status,
                     "latency_ms": round((time.perf_counter() - started) * 1000),
@@ -554,7 +575,12 @@ class AwsTextractExtractionProvider(ExtractionProvider):
         )
 
     async def extract_bytes(
-        self, document_bytes: bytes, *, mime_type: str, request_id: str
+        self,
+        document_bytes: bytes,
+        *,
+        mime_type: str,
+        request_id: str,
+        before_retry: Callable[[], Awaitable[None]] | None = None,
     ) -> ExtractionProviderResult:
         if mime_type not in TEXTRACT_SUPPORTED_MIME_TYPES:
             raise InvalidDocumentError("Document type is not supported")
@@ -565,6 +591,8 @@ class AwsTextractExtractionProvider(ExtractionProvider):
         last_error: DocumentExtractionError | None = None
         traces: list[ProviderAttemptTrace] = []
         for attempt in range(1, self.config.provider_max_attempts + 1):
+            if attempt > 1 and before_retry is not None:
+                await before_retry()
             try:
                 client = self._get_client()
                 response = await asyncio.wait_for(
@@ -757,6 +785,10 @@ class AwsTextractExtractionProvider(ExtractionProvider):
             except DocumentExtractionError:
                 raise
 
+            # AnalyzeDocument has no client token. Never replay a timed-out
+            # call, including a thread still running after asyncio cancellation.
+            if not isinstance(last_error, ProviderThrottledError):
+                break
             if attempt < self.config.provider_max_attempts:
                 delay = min(4.0, 0.25 * (2 ** (attempt - 1))) + random.uniform(0, 0.2)
                 await asyncio.sleep(delay)
@@ -768,7 +800,7 @@ class AwsTextractExtractionProvider(ExtractionProvider):
                     "event": "document_extraction_retry_exhausted",
                     "request_id": request_id,
                     "provider": "aws_textract",
-                    "attempt_count": self.config.provider_max_attempts,
+                    "attempt_count": attempt,
                     "error_code": last_error.error_code,
                     "latency_ms": round((time.perf_counter() - started) * 1000),
                 }
