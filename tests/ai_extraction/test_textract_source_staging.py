@@ -65,6 +65,8 @@ class _MemoryS3:
             raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
         self.objects[key] = {
             "VersionId": "synthetic-version",
+            "ObjectLockLegalHoldStatus": "OFF",
+            "ETag": "synthetic-etag",
             "Metadata": kwargs["Metadata"],
             "ChecksumSHA256": kwargs["ChecksumSHA256"],
             "Body": kwargs["Body"],
@@ -73,12 +75,17 @@ class _MemoryS3:
             "SSEKMSKeyId": kwargs["SSEKMSKeyId"],
         }
 
-        return {"VersionId": "synthetic-version"}
+        return {"VersionId": "synthetic-version", "ETag": "synthetic-etag"}
+
+    def get_object_retention(self, *, Bucket: str, Key: str, VersionId: str):
+        assert self.objects[Bucket, Key]["VersionId"] == VersionId
+        return {"Retention": {}}
 
     def delete_object(self, *, Bucket: str, Key: str, VersionId: str):
         assert VersionId == "synthetic-version"
         self.delete_calls += 1
         self.objects.pop((Bucket, Key), None)
+        return {"VersionId": VersionId}
 
 
 def _prepared(
@@ -157,7 +164,7 @@ async def test_staging_is_sse_kms_idempotent_and_cleanup_is_repeatable():
             "state": "stored",
             "write_id": write_id,
             "version": first.version_id,
-            "etag": None,
+            "etag": first.etag,
             "patient": str(prepared.patient_id),
             "document": str(prepared.source_document_id),
             "location": module.namespace(f"{first.bucket}/{first.key}"),
@@ -201,6 +208,22 @@ async def test_staging_is_sse_kms_idempotent_and_cleanup_is_repeatable():
             module.ObjectReceipt.mark.assert_not_awaited()
             module.ObjectReceipt.audit.assert_not_awaited()
             assert s3.delete_calls == 0
+        # Neither partial metadata nor a hold imposed after the durable
+        # cleanup request permits a remote DELETE or a completion receipt.
+        for hold in ("ON", None):
+            with patch.dict(stored, ObjectLockLegalHoldStatus=hold):
+                with pytest.raises(TextractSourceStagingError, match="CLEANUP_HELD"):
+                    await stager.delete(db=db, tenant_id=tenant, provider_attempt_id=attempt)
+        request.assert_not_awaited()
+        with patch.object(
+            s3, "head_object", Mock(side_effect=[stored, {**stored, "ObjectLockLegalHoldStatus": "ON"}])
+        ):
+            with pytest.raises(TextractSourceStagingError, match="CLEANUP_HELD"):
+                await stager.delete(db=db, tenant_id=tenant, provider_attempt_id=attempt)
+        assert s3.delete_calls == 0
+        request.assert_awaited_once_with(db, "stage_cleanup")
+        request.reset_mock()
+        module.ObjectReceipt.mark.assert_not_awaited()
         assert await stager.delete(db=db, tenant_id=tenant, provider_attempt_id=attempt)
         assert not await stager.delete(
             db=db, tenant_id=tenant, provider_attempt_id=attempt

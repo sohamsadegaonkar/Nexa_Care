@@ -33,6 +33,11 @@ logger = logging.getLogger("nexa_logger")
 LEASE = timedelta(minutes=15)
 SYNC_IN_FLIGHT = "SYNC_OCR_IN_FLIGHT"
 SYNC_UNCONFIRMED = "SYNC_OCR_RECONCILIATION_REQUIRED"
+SYNC_TERMINAL = {
+    "CONFIRMED_PROCESSED": "SYNC_OCR_PROCESSED_HELD",
+    "CONFIRMED_NOT_PROCESSED": "SYNC_OCR_NOT_PROCESSED_HELD",
+}
+SYNC_HELD = (SYNC_UNCONFIRMED, *SYNC_TERMINAL.values())
 _RETRYABLE = (
     ProviderJobStatus.FAILED_RETRYABLE.value,
     ProviderJobStatus.SUPERSEDED.value,
@@ -58,6 +63,8 @@ def due_jobs() -> Select[tuple[Job]]:
         .where(
             Job.tenant_id.is_not(None),
             ~active,
+            # A status-only reset must never restart a held dispatch.
+            or_(Job.error_code.is_(None), Job.error_code.not_in(SYNC_HELD)),
             or_(
                 Job.status.in_(("extraction_pending", "queued")),
                 and_(

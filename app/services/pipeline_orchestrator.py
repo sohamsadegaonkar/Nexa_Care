@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.extractor import (
@@ -58,6 +58,7 @@ from app.models.pipeline import (
 from app.models.extraction_decision import ExtractionDecisionPolicy
 from app.models.field_evidence import EvidenceIssue, SnapshotState
 from app.models.shards import NexaVault
+from app.services.provider_ocr_reconciliation import bind_sync_dispatch
 from app.services.provider_ingestion_worker import (
     LEASE,
     SYNC_IN_FLIGHT,
@@ -675,12 +676,13 @@ async def _hold_unconfirmed(
     job.retryable = False
     job.completed_at = now
     job.error_code = SYNC_UNCONFIRMED
+    key = f"extraction:{job.id}:{job.attempt_count}:unconfirmed"
     await enqueue_audit_event(
         db,
         audit_context=AuditContext.for_tenant(
             tenant_id=str(job.tenant_id), domain=AuditDomain.PIPELINE
         ),
-        idempotency_key=f"extraction:{job.id}:{job.attempt_count}:unconfirmed",
+        idempotency_key=key,
         actor_id="SYSTEM_PIPELINE",
         event_type="EXTRACTION_JOB_FAILED",
         target_id=str(job.id),
@@ -692,6 +694,30 @@ async def _hold_unconfirmed(
             "retryable": False,
         },
     )
+    # An ignored outbox conflict must not consume the durable in-flight
+    # marker. A later lease owner can finish quarantine without dispatch.
+    audit = (
+        await db.execute(
+            text("""SELECT patient_id, payload FROM public.audit_outbox
+                WHERE tenant_id=:tenant AND idempotency_key=:key
+                  AND actor_id='SYSTEM_PIPELINE' AND event_type='EXTRACTION_JOB_FAILED'
+                  AND status IN ('pending','processing','processed') FOR UPDATE"""),
+            {"tenant": str(job.tenant_id), "key": key},
+        )
+    ).one_or_none()
+    if (
+        audit is None
+        or str(audit.patient_id) != str(job.patient_id)
+        or audit.payload.get("target_id") != str(job.id)
+        or audit.payload.get("status") != "FAILED"
+        or audit.payload.get("metadata")
+        != {
+            "error_code": SYNC_UNCONFIRMED,
+            "attempt_count": job.attempt_count,
+            "retryable": False,
+        }
+    ):
+        raise LeaseLost
     await db.commit()
 
 
@@ -937,6 +963,7 @@ async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, A
             # The locked, durable (job, request, provider, attempt) identity is
             # the fence even if this process dies before observing the reply.
             await authorize_attempt(lock=True)
+            await bind_sync_dispatch(db, job, document)
             job.error_code = SYNC_IN_FLIGHT
             await db.commit()
         # Source retrieval and extractor selection may await.  The protected
@@ -967,14 +994,19 @@ async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, A
                 )
             ):
                 raise
-            job = await reload_for_failure()
-            if isinstance(exc, DocumentExtractionError):
-                await persist_provider_attempt_events(
-                    db, job=job, traces=exc.provider_attempt_traces
+            try:
+                job = await reload_for_failure()
+                if isinstance(exc, DocumentExtractionError):
+                    await persist_provider_attempt_events(
+                        db, job=job, traces=exc.provider_attempt_traces
+                    )
+                await _hold_unconfirmed(
+                    db, job, await db.scalar(select(func.clock_timestamp()))
                 )
-            await _hold_unconfirmed(
-                db, job, await db.scalar(select(func.clock_timestamp()))
-            )
+            except Exception:
+                # Quarantine writes and audit are atomic. Preserve the earlier
+                # dispatch fence on rollback or an unknown commit outcome.
+                raise LeaseLost from None
             return {
                 "job_id": str(job.id),
                 "status": job.status,

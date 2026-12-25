@@ -99,7 +99,9 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
         # Avoid patient/tenant identifiers in cloud object names and HTTP paths.
         return hashlib.sha256((self._prefix + object_key).encode("ascii")).hexdigest() + ".bin"
 
-    def _with_blob(self, object_key: str, operation: Callable[[Any], Any]) -> Any:
+    def _with_blob(
+        self, object_key: str, operation: Callable[[Any], Any], *, recovery: bool = False
+    ) -> Any:
         kwargs = {"client_id": self.client_id} if self.client_id else {}
         # Construct a single-purpose client per operation; no ambient CLI/shared
         # key/SAS fallback, no container creation and no public source URL.
@@ -114,6 +116,11 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
                     properties = container.get_container_properties(logging_enable=False)
                     if properties.public_access is not None:
                         raise DocumentStorageError("Azure document container is not private")
+                    if recovery and (
+                        getattr(properties, "has_legal_hold", None) is not False
+                        or getattr(properties, "has_immutability_policy", None) is not False
+                    ):
+                        raise DocumentStorageError("Azure container retention uncertain")
                     with container.get_blob_client(self._blob_name(object_key)) as blob:
                         return operation(blob)
         except DocumentStorageError:
@@ -220,7 +227,9 @@ class AzureEncryptedDocumentStorage(DocumentStorage):
     async def delete_document(
         self, storage_ref: str, *, tenant_id: str, patient_id: str
     ) -> None:
-        await self._delete(storage_ref, patient_id=patient_id, tenant_id=tenant_id)
+        self._key_for_ref(storage_ref, self._owner_prefix(patient_id, tenant_id))
+        # A storage reference alone cannot prove the generation or release.
+        raise DocumentStorageError("Provider deletion requires archive recovery")
 
     async def put_patient_document(
         self, data: bytes, *, patient_id: str, mime_type: str

@@ -387,8 +387,9 @@ class S3EncryptedDocumentStorage(DocumentStorage):
     async def delete_document(
         self, storage_ref: str, *, tenant_id: str, patient_id: str
     ) -> None:
-        key = self._object_key(storage_ref, tenant_id, patient_id)
-        await asyncio.to_thread(self.client.delete_object, Bucket=self.bucket, Key=key)
+        self._object_key(storage_ref, tenant_id, patient_id)
+        # Only provider archive recovery has the receipt and audited version.
+        raise DocumentStorageError("Provider deletion requires archive recovery")
 
     async def delete_patient_document(
         self, storage_ref: str, *, patient_id: str

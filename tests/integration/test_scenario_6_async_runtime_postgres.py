@@ -129,17 +129,24 @@ class _FakeS3:
         self.objects[identity] = {
             "Body": kwargs["Body"],
             "VersionId": "synthetic-version",
+            "ObjectLockLegalHoldStatus": "OFF",
+            "ETag": "synthetic-etag",
             "Metadata": kwargs["Metadata"],
             "ChecksumSHA256": kwargs["ChecksumSHA256"],
             "ServerSideEncryption": kwargs["ServerSideEncryption"],
             "SSEKMSKeyId": kwargs["SSEKMSKeyId"],
         }
 
-        return {"VersionId": "synthetic-version"}
+        return {"VersionId": "synthetic-version", "ETag": "synthetic-etag"}
+
+    def get_object_retention(self, *, Bucket: str, Key: str, VersionId: str):
+        assert self.objects[Bucket, Key]["VersionId"] == VersionId
+        return {"Retention": {}}
 
     def delete_object(self, *, Bucket: str, Key: str, VersionId: str):
         assert VersionId == "synthetic-version"
         self.objects.pop((Bucket, Key), None)
+        return {"VersionId": VersionId}
 
 
 class _FakeTextract:
