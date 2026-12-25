@@ -16,6 +16,9 @@ on:
       - 'Dockerfile'
       - 'scripts/render_azure_demo_plan.py'
       - 'tests/test_azure*.py'
+      - 'tests/provider_azure_sdk_contract.py'
+      - 'app/services/provider_archive_recovery.py'
+      - 'app/services/provider_retention.py'
       - '.github/workflows/azure-foundation-ci.yml'
 
 permissions:
@@ -36,7 +39,7 @@ jobs:
           python -m pip check
           python -c "from azure.ai.documentintelligence import DocumentIntelligenceClient; from azure.keyvault.keys.crypto import CryptographyClient; from azure.identity import ManagedIdentityCredential; from azure.storage.blob import ContainerClient; from azure.core.exceptions import ResourceNotFoundError"
       - name: Offline Azure adapter and review plan tests
-        run: python -m pytest tests/test_azure_document_storage.py tests/test_azure_demo_plan.py tests/test_azure_key_vault_envelope.py tests/test_azure_document_intelligence.py -q --junitxml=.test-results/azure-offline.xml
+        run: python -m pytest tests/test_azure_document_storage.py tests/test_azure_demo_plan.py tests/test_azure_key_vault_envelope.py tests/test_azure_document_intelligence.py tests/provider_azure_sdk_contract.py -q --junitxml=.test-results/azure-offline.xml
         env:
           ENVIRONMENT: test
           SUPABASE_URL: https://placeholder.supabase.co

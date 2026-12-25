@@ -35,6 +35,12 @@ from app.services.patient_external_record_source_safety import (
     qualify_patient_source_for_extraction,
 )
 from app.services.document_storage import DocumentStorage, DocumentStorageError
+from app.services.provider_retention import (
+    receipt_released,
+    s3_acknowledged,
+    s3_released,
+    valid_version,
+)
 from app.services.provider_object_receipts import (
     STAGE,
     ObjectReceipt,
@@ -478,10 +484,9 @@ class TextractSourceStager:
             raise TextractSourceStagingError("ASYNC_PROVIDER_RECEIPT_MISSING")
         facts = record.response_payload
         if (
-            record.retention_expires_at is not None
+            not await receipt_released(db, record)
             or facts.get("patient") != str(owner.patient_id)
             or facts.get("document") != str(owner.source_document_id)
-            or facts.get("hold")
             or record.actor_id != "SYSTEM_PIPELINE"
         ):
             raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
@@ -489,7 +494,7 @@ class TextractSourceStager:
             return False
         if record.response_status != 202:
             raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
-        if facts["state"] == "stored" and facts.get("version") in (None, "", "null"):
+        if facts["state"] == "stored" and not valid_version(facts.get("version")):
             raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
         key = deterministic_staging_key(
             tenant_id=tenant_id, provider_attempt_id=provider_attempt_id
@@ -540,10 +545,16 @@ class TextractSourceStager:
                     or _metadata_value(metadata, "source-document-id")
                     != facts["document"]
                     or _metadata_value(metadata, "source-sha256") != record.request_hash
-                    or head.get("ObjectLockLegalHoldStatus") == "ON"
-                    or head.get("ObjectLockRetainUntilDate")
+                    or not valid_version(head.get("VersionId"))
+                    or not isinstance(head.get("ETag"), str)
+                    or not head["ETag"].strip()
                 ):
                     raise TextractSourceStagingError("ASYNC_PROVIDER_RECEIPT_MISMATCH")
+                location["VersionId"] = head["VersionId"]
+                if not s3_released(
+                    head, await self._io("get_object_retention", **location)
+                ):
+                    raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
                 if reserved:
                     await self._require_unique_version(key, head.get("VersionId"))
                     if dry_run:
@@ -559,15 +570,28 @@ class TextractSourceStager:
                     facts["etag"],
                 ):
                     raise TextractSourceStagingError("ASYNC_PROVIDER_RECEIPT_MISMATCH")
-                if facts["version"] and facts["version"] != "null":
-                    location["VersionId"] = facts["version"]
-                else:
-                    raise TextractSourceStagingError("ASYNC_PROVIDER_RECEIPT_MISSING")
             if dry_run:
                 return head is not None
             await receipt.audit(db, "stage_cleanup")
             if head is not None:
                 await receipt.request_cleanup(db, "stage_cleanup")
+                pinned = await self._io(
+                    "head_object", **location, ChecksumMode="ENABLED"
+                )
+                if any(
+                    pinned.get(field) != head.get(field)
+                    for field in (
+                        "Metadata",
+                        "VersionId",
+                        "ETag",
+                        "ChecksumSHA256",
+                        "ServerSideEncryption",
+                        "SSEKMSKeyId",
+                    )
+                ) or not s3_released(
+                    pinned, await self._io("get_object_retention", **location)
+                ):
+                    raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
             await check_erasure_registry(str(owner.patient_id), db)
             if (
                 owner.status == "VALIDATING_COMPLETE_RESULT"
@@ -581,7 +605,9 @@ class TextractSourceStager:
             ):
                 raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
             if head is not None:
-                await self._io("delete_object", **location)
+                response = await self._io("delete_object", **location)
+                if not s3_acknowledged(response, location["VersionId"]):
+                    raise TextractSourceStagingError("ASYNC_PROVIDER_CLEANUP_HELD")
             await receipt.mark(db, "cleaned")
             return head is not None
         except ClientError as exc:
@@ -676,7 +702,7 @@ async def read_staged_source(
         record.actor_id != "SYSTEM_PIPELINE"
         or record.response_status != 202
         or record.retention_expires_at is not None
-        or facts.get("hold")
+        or facts.get("hold", False) is not False
         or record.request_hash != prepared.content_hash
         or facts.get("state") not in ("reserved", "stored")
         or not re.fullmatch(r"[a-f0-9]{32}", facts.get("write_id", ""))

@@ -35,6 +35,60 @@ _OUTBOX_INSERT_GLOBAL_SQL = text(
 )
 
 
+def _event_payload(
+    audit_context: AuditContext,
+    target_id: str,
+    status: str,
+    metadata: dict[str, Any] | None,
+) -> dict[str, Any]:
+    return {
+        "target_id": str(target_id),
+        "status": status,
+        "metadata": metadata or {},
+        "tenant_id": audit_context.tenant_id,
+        "hospital_id": audit_context.hospital_id,
+        "audit_domain": audit_context.domain.value,
+    }
+
+
+async def tenant_audit_matches(
+    db: AsyncSession,
+    *,
+    audit_context: AuditContext,
+    idempotency_key: str,
+    actor_id: str,
+    event_type: str,
+    target_id: str,
+    patient_id: str | None,
+    status: str = "SUCCESS",
+    metadata: dict[str, Any] | None = None,
+) -> bool:
+    """Lock and verify a tenant event. An ignored insert conflict proves nothing."""
+    if not audit_context.tenant_id:
+        return False
+    row = (
+        await db.execute(
+            text("""
+                SELECT actor_id, event_type, chain_partition, patient_id, payload, status
+                FROM public.audit_outbox
+                WHERE tenant_id=:tenant AND idempotency_key=:key FOR UPDATE
+            """),
+            {"tenant": audit_context.tenant_id, "key": idempotency_key},
+        )
+    ).one_or_none()
+    expected = _event_payload(audit_context, target_id, status, metadata)
+    return (
+        row is not None
+        and row.status in {"pending", "processing", "processed"}
+        and row.actor_id == str(actor_id)
+        and row.event_type == event_type
+        and row.chain_partition == derive_audit_partition(audit_context)
+        and (str(row.patient_id) if row.patient_id is not None else None) == patient_id
+        and json.dumps(row.payload, sort_keys=True)
+        == json.dumps(expected, sort_keys=True)
+    )
+
+
 async def enqueue_audit_event(
     db: AsyncSession,
     *,
@@ -48,14 +102,7 @@ async def enqueue_audit_event(
     metadata: dict[str, Any] | None = None,
 ) -> None:
     """Stage an audit event on ``db`` without committing its transaction."""
-    payload = {
-        "target_id": str(target_id),
-        "status": status,
-        "metadata": metadata or {},
-        "tenant_id": audit_context.tenant_id,
-        "hospital_id": audit_context.hospital_id,
-        "audit_domain": audit_context.domain.value,
-    }
+    payload = _event_payload(audit_context, target_id, status, metadata)
     await db.execute(
         (
             _OUTBOX_INSERT_TENANT_SQL

@@ -58,6 +58,7 @@ from app.models.pipeline import (
 from app.models.extraction_decision import ExtractionDecisionPolicy
 from app.models.field_evidence import EvidenceIssue, SnapshotState
 from app.models.shards import NexaVault
+from app.services.provider_ocr_reconciliation import bind_sync_dispatch
 from app.services.provider_ingestion_worker import (
     LEASE,
     SYNC_IN_FLIGHT,
@@ -83,7 +84,7 @@ from app.services.approved_access_capability import (
     validate_live_document_processing_request,
 )
 from app.security.erasure_registry import check_erasure_registry
-from app.services.audit_outbox import enqueue_audit_event
+from app.services.audit_outbox import enqueue_audit_event, tenant_audit_matches
 from app.services.extraction_routing import evaluate_and_persist_lane
 from app.services.clinical_evidence_integrity import (
     SourceRelationType,
@@ -675,12 +676,12 @@ async def _hold_unconfirmed(
     job.retryable = False
     job.completed_at = now
     job.error_code = SYNC_UNCONFIRMED
-    await enqueue_audit_event(
-        db,
+    key = f"extraction:{job.id}:{job.attempt_count}:unconfirmed"
+    event = dict(
         audit_context=AuditContext.for_tenant(
             tenant_id=str(job.tenant_id), domain=AuditDomain.PIPELINE
         ),
-        idempotency_key=f"extraction:{job.id}:{job.attempt_count}:unconfirmed",
+        idempotency_key=key,
         actor_id="SYSTEM_PIPELINE",
         event_type="EXTRACTION_JOB_FAILED",
         target_id=str(job.id),
@@ -692,6 +693,10 @@ async def _hold_unconfirmed(
             "retryable": False,
         },
     )
+    await enqueue_audit_event(db, **event)
+    # An outbox conflict must leave the durable in-flight fence intact.
+    if not await tenant_audit_matches(db, **event):
+        raise LeaseLost
     await db.commit()
 
 
@@ -937,6 +942,7 @@ async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, A
             # The locked, durable (job, request, provider, attempt) identity is
             # the fence even if this process dies before observing the reply.
             await authorize_attempt(lock=True)
+            await bind_sync_dispatch(db, job, document)
             job.error_code = SYNC_IN_FLIGHT
             await db.commit()
         # Source retrieval and extractor selection may await.  The protected
@@ -967,14 +973,19 @@ async def _process_attempt(job_uuid: uuid.UUID, db: AsyncSession) -> dict[str, A
                 )
             ):
                 raise
-            job = await reload_for_failure()
-            if isinstance(exc, DocumentExtractionError):
-                await persist_provider_attempt_events(
-                    db, job=job, traces=exc.provider_attempt_traces
+            try:
+                job = await reload_for_failure()
+                if isinstance(exc, DocumentExtractionError):
+                    await persist_provider_attempt_events(
+                        db, job=job, traces=exc.provider_attempt_traces
+                    )
+                await _hold_unconfirmed(
+                    db, job, await db.scalar(select(func.clock_timestamp()))
                 )
-            await _hold_unconfirmed(
-                db, job, await db.scalar(select(func.clock_timestamp()))
-            )
+            except Exception:
+                # Quarantine writes and audit are atomic. Preserve the earlier
+                # dispatch fence on rollback or an unknown commit outcome.
+                raise LeaseLost from None
             return {
                 "job_id": str(job.id),
                 "status": job.status,

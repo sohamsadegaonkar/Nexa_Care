@@ -12,6 +12,7 @@ import base64
 import hashlib
 import os
 import re
+import stat
 import uuid
 from datetime import timedelta
 from importlib import import_module
@@ -22,7 +23,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.models.pipeline import DocumentStorage, ExtractionJob
 from app.security.erasure_registry import check_erasure_registry
-from app.services.azure_document_storage import AzureEncryptedDocumentStorage
+from app.services.azure_document_storage import (
+    AzureEncryptedDocumentStorage,
+    _MAX_CIPHERTEXT,
+)
 from app.services.document_storage import (
     DocumentStorageError,
     LocalEncryptedDocumentStorage,
@@ -36,6 +40,13 @@ from app.services.provider_object_receipts import (
     defer_receipt,
     namespace,
     receipts,
+)
+from app.services.provider_retention import (
+    azure_released,
+    receipt_released,
+    s3_acknowledged,
+    s3_released,
+    valid_version,
 )
 
 # Operational safety margin for incomplete writes only. Clinical records
@@ -102,30 +113,58 @@ class ArchiveWrite:
                 await _reconcile(db, self.storage, record, dry_run=False)
 
 
+def _same_local_entry(before, current):
+    if not current.st_ino or not os.path.samestat(before, current):
+        return False
+    if os.name == "nt":
+        # Windows fstat and lstat can use different meanings of ctime.
+        # Both expose creation time explicitly on the supported Python 3.12.
+        created = getattr(before, "st_birthtime_ns", None)
+        return created is not None and created == getattr(
+            current, "st_birthtime_ns", None
+        )
+    return before.st_ctime_ns == current.st_ctime_ns
+
+
 def _local_generation(storage, key, record, *, remove):
     path = storage._path(key)
     if path != storage.root / key:
         raise DocumentStorageError("Unsafe archive path")
     try:
-        with path.open("rb") as handle:
-            before = os.fstat(handle.fileno())
-            if (
-                before.st_nlink != 1
-                or (
-                    record.response_payload["state"] == "stored"
-                    and record.response_payload["version"] != local_generation(before)
-                )
-                or hashlib.file_digest(handle, "sha256").hexdigest()
-                != record.request_hash
-            ):
-                raise DocumentStorageError("Archive generation changed")
-            if remove:
-                current = path.lstat()
-                if local_generation(before) != local_generation(current):
-                    raise DocumentStorageError("Archive generation changed")
-                path.unlink()
+        opened = path.open("rb")
     except FileNotFoundError:
+        # A missing mount or parent is not evidence of a successful unlink.
+        if not path.parent.is_dir() or path.parent.resolve(strict=True) != path.parent:
+            raise DocumentStorageError("Archive directory unavailable") from None
         return False
+    with opened as handle:
+        before = os.fstat(handle.fileno())
+        if (
+            before.st_nlink != 1
+            or (
+                record.response_payload["state"] == "stored"
+                and record.response_payload["version"] != local_generation(before)
+            )
+            or hashlib.file_digest(handle, "sha256").hexdigest() != record.request_hash
+        ):
+            raise DocumentStorageError("Archive generation changed")
+        # Keep the receipt format unchanged and compare handle timestamps
+        # only with other handle timestamps.
+        if local_generation(before) != local_generation(os.fstat(handle.fileno())):
+            raise DocumentStorageError("Archive generation changed")
+    # Windows disallows unlink while our read handle is open.
+    current = path.lstat()
+    if (
+        not stat.S_ISREG(current.st_mode)
+        or current.st_nlink != 1
+        or not _same_local_entry(before, current)
+        or before.st_size != current.st_size
+        or before.st_mtime_ns != current.st_mtime_ns
+        or storage._path(key) != path
+    ):
+        raise DocumentStorageError("Archive generation changed")
+    if remove:
+        path.unlink()
     return local_generation(before), None
 
 
@@ -156,71 +195,112 @@ def _s3_generation(storage, key, record, *, remove):
         head.get("ChecksumSHA256")
         != base64.b64encode(bytes.fromhex(record.request_hash)).decode()
         or head.get("ServerSideEncryption") != "aws:kms"
-        or head.get("ObjectLockLegalHoldStatus") == "ON"
-        or head.get("ObjectLockRetainUntilDate")
-        or version == "null"
+        or not valid_version(version)
+        or not isinstance(etag, str)
+        or not etag.strip()
         or (
             facts["state"] == "stored"
             and (facts["version"], facts["etag"]) != (version, etag)
         )
     ):
         raise DocumentStorageError("Archive generation not eligible")
-    if version:
-        # A crash before PUT acknowledgement has only the reserved ciphertext
-        # digest. Require a unique generation, never infer from a reused key.
-        if facts["state"] == "reserved":
-            history = storage.client.list_object_versions(
-                Bucket=storage.bucket, Prefix=key, MaxKeys=2
-            )
-            if (
-                history.get("IsTruncated") is not False
-                or history.get("DeleteMarkers")
-                or [(v["Key"], v["VersionId"]) for v in history.get("Versions", [])]
-                != [(key, version)]
-            ):
-                raise DocumentStorageError("Ambiguous archive generation")
-        params["VersionId"] = version
-    else:
-        raise DocumentStorageError("Unverifiable archive generation")
-    if remove:
-        storage.client.delete_object(**params)
+    # A crash before PUT acknowledgement has only the reserved ciphertext
+    # digest. Require a unique generation, never infer from a reused key.
+    if facts["state"] == "reserved":
+        history = storage.client.list_object_versions(
+            Bucket=storage.bucket, Prefix=key, MaxKeys=2
+        )
+        if (
+            history.get("IsTruncated") is not False
+            or history.get("DeleteMarkers")
+            or [(v["Key"], v["VersionId"]) for v in history.get("Versions", [])]
+            != [(key, version)]
+        ):
+            raise DocumentStorageError("Ambiguous archive generation")
+    params["VersionId"] = version
+    pinned = storage.client.head_object(**params, ChecksumMode="ENABLED")
+    if any(
+        pinned.get(field) != head.get(field)
+        for field in (
+            "VersionId",
+            "ETag",
+            "ChecksumSHA256",
+            "ServerSideEncryption",
+            "ObjectLockLegalHoldStatus",
+            "ObjectLockMode",
+            "ObjectLockRetainUntilDate",
+        )
+    ) or not s3_released(pinned, storage.client.get_object_retention(**params)):
+        raise DocumentStorageError("Archive version held")
+    if remove and not s3_acknowledged(storage.client.delete_object(**params), version):
+        raise DocumentStorageError("Archive deletion unconfirmed")
     return version, etag
 
 
 def _azure_generation(storage, key, record, *, remove):
     facts = record.response_payload
 
+    version, etag = facts.get("version"), facts.get("etag")
+    if (
+        facts["state"] != "stored"
+        or not valid_version(version)
+        or not isinstance(etag, str)
+        or not etag.strip()
+    ):
+        raise DocumentStorageError("Unverified archive generation")
+
     def reconcile(blob):
         try:
-            props = blob.get_blob_properties(logging_enable=False)
+            current = blob.get_blob_properties(logging_enable=False)
         except storage._not_found as exc:
-            if exc.error_code == "BlobNotFound" and not facts.get("version"):
-                return False
-            raise
-        # Azure is synthetic-only. A missing write acknowledgement or a
-        # retention policy requires review, never a broad blob delete.
-        if (
-            facts["state"] != "stored"
-            or not facts.get("version")
-            or not facts.get("etag")
-            or props.etag != facts["etag"]
-            or props.version_id != facts["version"]
-            or props.has_legal_hold
-            or getattr(props.immutability_policy, "expiry_time", None)
-        ):
-            raise DocumentStorageError("Unverified archive generation")
-        if remove:
-            blob.delete_blob(
-                version_id=props.version_id,
-                etag=props.etag,
-                logging_enable=False,
-                match_condition=import_module(
-                    "azure.core"
-                ).MatchConditions.IfNotModified,
-            )
-        return props.version_id, props.etag
+            if exc.error_code != "BlobNotFound":
+                raise
+            try:
+                blob.get_blob_properties(version_id=version, logging_enable=False)
+            except storage._not_found as pinned:
+                if pinned.error_code == "BlobNotFound":
+                    return False
+                raise
+            raise DocumentStorageError("Archive generation hidden") from None
 
-    return storage._with_blob(key, reconcile)
+        def verify(props):
+            if (
+                props.etag != etag
+                or props.version_id != version
+                or not azure_released(props)
+            ):
+                raise DocumentStorageError("Unverified archive generation")
+
+        verify(current)
+        conditions = dict(
+            version_id=version,
+            etag=etag,
+            logging_enable=False,
+            match_condition=import_module("azure.core").MatchConditions.IfNotModified,
+        )
+        ciphertext = blob.download_blob(
+            offset=0, length=_MAX_CIPHERTEXT + 1, **conditions
+        ).readall()
+        if (
+            not 29 <= len(ciphertext) <= _MAX_CIPHERTEXT
+            or hashlib.sha256(ciphertext).hexdigest() != record.request_hash
+        ):
+            raise DocumentStorageError("Archive integrity mismatch")
+        verify(blob.get_blob_properties(version_id=version, logging_enable=False))
+        if remove:
+            # Azure delete_blob returns None. Acknowledge only when the
+            # exact version subsequently reports BlobNotFound.
+            blob.delete_blob(**conditions)
+            try:
+                blob.get_blob_properties(version_id=version, logging_enable=False)
+            except storage._not_found as exc:
+                if exc.error_code != "BlobNotFound":
+                    raise
+            else:
+                raise DocumentStorageError("Archive deletion unconfirmed")
+        return version, etag
+
+    return storage._with_blob(key, reconcile, recovery=True)
 
 
 async def _reconcile(db, storage, record, *, dry_run):
@@ -237,12 +317,8 @@ async def _reconcile(db, storage, record, *, dry_run):
         or facts["patient"] != str(patient)
         or record.actor_id != "SYSTEM_PIPELINE"
         or record.idempotency_key != record.resource_id
-        or record.retention_expires_at is not None
-        or facts.get("hold")
-        or (
-            facts.get("state") == "stored"
-            and facts.get("version") in (None, "", "null")
-        )
+        or not await receipt_released(db, record)
+        or (facts.get("state") == "stored" and not valid_version(facts.get("version")))
         or facts.get("state") not in ("stored", "reserved")
         or not re.fullmatch(r"[0-9a-f]{32}\.bin", facts["file"])
     ):

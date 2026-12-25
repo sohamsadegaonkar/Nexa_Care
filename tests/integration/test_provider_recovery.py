@@ -358,11 +358,20 @@ async def test_recovery_drains_submitted_without_restarting(flow, monkeypatch, m
                 row.reconciliation_attempt_count = 3
             if mode == "expired_start":
                 row.provider_started_at -= timedelta(days=2)
-        async with flow.factory.begin() as db:
+        # The poller is global. Other tests leave durable, active attempts
+        # in this database. Model their owners with real row locks so this
+        # synthetic provider cannot consume their retry budgets or deadlines.
+        async with flow.factory.begin() as peers, flow.factory.begin() as db:
+            await peers.execute(
+                select(Attempt.id)
+                .where(Attempt.id != attempt_id)
+                .with_for_update(skip_locked=True)
+            )
             claims = await lifecycle.claim_due_provider_reconciliations(
                 db, include_submitted=True, batch_size=100, max_attempts=max_attempts
             )
             own = [c for c in claims if c.provider_attempt_id == attempt_id]
+            assert claims == own
             if mode in {"budget", "expired_start"}:
                 assert not own
                 assert (
@@ -668,6 +677,7 @@ async def test_versioned_cleanup_rotates_failed_rows_after_grace(flow):
         "ack",
         "replaced",
         "hold",
+        "expired",
         "outage",
         "audit_failure",
         "audit_conflict",
@@ -768,6 +778,14 @@ async def test_encrypted_archive_recovery_after_abrupt_exit(flow, monkeypatch, m
     with monkeypatch.context() as patch:
         if mode == "replaced":
             original.write_bytes(b"changed")
+        elif mode == "expired":
+            async with flow.factory.begin() as db:
+                await db.execute(
+                    text("""UPDATE mutation_idempotency
+                            SET retention_expires_at=clock_timestamp()-interval '1 second'
+                            WHERE tenant_id=:t AND operation='provider.archive.put.v1'"""),
+                    {"t": str(flow.tenant)},
+                )
         elif mode == "hold":
             async with flow.factory.begin() as db:
                 await db.execute(
@@ -994,6 +1012,8 @@ async def test_s3_archive_generation_requires_exact_ownership(flow, monkeypatch,
         "ServerSideEncryption": "aws:kms",
         "ObjectLockLegalHoldStatus": "ON" if mode == "held" else "OFF",
     }
+    client.get_object_retention.return_value = {"Retention": {}}
+    client.delete_object.return_value = {"VersionId": version}
     if mode in {"hidden", "absent"}:
         from botocore.exceptions import ClientError
 

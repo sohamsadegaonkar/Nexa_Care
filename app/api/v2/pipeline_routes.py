@@ -99,6 +99,12 @@ from app.services.patient_external_record_source_safety import (
 )
 from app.services.provider_upload import ProviderUpload, UploadConflict
 from app.services.provider_archive_recovery import ArchiveWrite
+from app.services.provider_ingestion_worker import SYNC_HELD, SYNC_UNCONFIRMED
+from app.services.provider_ocr_reconciliation import (
+    SyncDecision,
+    pending_sync_case,
+    reconcile_sync_ocr,
+)
 from app.services.pipeline_orchestrator import process_extraction_job
 from app.services.record_ingestion import ingest_extracted_fields
 from app.services.document_storage import get_document_storage
@@ -204,6 +210,9 @@ class ExtractionJobStatusResponse(BaseModel):
     document_type: str
     provider: str | None = None
     provider_version: str | None = None
+    sync_reconciliation_case_id: str | None = None
+    sync_reconciliation_attempt: int | None = None
+    sync_reconciliation_version: int | None = None
     document_confidence: float | None = None
     routing_lane: Literal["SOURCE_ONLY", "QUARANTINE"] | None = None
     routing_reasons: list[str] = Field(default_factory=list)
@@ -669,6 +678,10 @@ async def get_extraction_job(
         .scalars()
         .all()
     )
+    sync_hold = job.error_code in SYNC_HELD
+    if sync_hold and candidate_rows:
+        # An unconfirmed dispatch cannot attest to any clinical candidates.
+        raise HTTPException(409, detail={"error_code": "SYNC_RECONCILIATION_CONFLICT"})
     for row in candidate_rows:
         _assert_candidate_authorization_binding(
             candidate=row, job=job, provider=provider
@@ -773,9 +786,16 @@ async def get_extraction_job(
             else []
         )
 
+    pending_sync = None
+    if sync_hold:
+        if job.status == "quarantined" and job.error_code == SYNC_UNCONFIRMED:
+            pending_sync = await pending_sync_case(db, job)
+        await _require_unerased(job.patient_id, db)
     identity_validation = (
         "failed"
         if identity_privacy_block
+        else "not_completed"
+        if sync_hold
         else "passed"
         if job.status
         in {
@@ -794,6 +814,9 @@ async def get_extraction_job(
         "document_type": job.document_type,
         "provider": job.extractor_provider,
         "provider_version": job.extractor_version,
+        "sync_reconciliation_case_id": str(pending_sync) if pending_sync else None,
+        "sync_reconciliation_attempt": job.attempt_count if pending_sync else None,
+        "sync_reconciliation_version": job.version if pending_sync else None,
         "document_confidence": (
             candidate_rows[0].document_confidence if candidate_rows else None
         ),
@@ -849,7 +872,10 @@ async def get_extraction_job_document(
         assert_job_authorization_binding(
             job=job, capability=capability, provider=current
         )
-        if job.status in {"quarantined", "identity_mismatch"}:
+        if (
+            job.status in {"quarantined", "identity_mismatch"}
+            or getattr(job, "error_code", None) in SYNC_HELD
+        ):
             raise HTTPException(
                 403, detail={"error_code": "DOCUMENT_SOURCE_RESTRICTED"}
             )
@@ -1473,6 +1499,7 @@ def _failure_quarantine_failure(exc: FailureQuarantineError) -> HTTPException:
         "FAILURE_QUARANTINE_ERASURE_ACCESS_BLOCKED",
     }
     unavailable = {
+        "FAILURE_QUARANTINE_AUDIT_UNAVAILABLE",
         "FAILURE_QUARANTINE_CONSENT_UNAVAILABLE",
         "FAILURE_QUARANTINE_ERASURE_REGISTRY_UNAVAILABLE",
     }
@@ -1518,17 +1545,31 @@ def _failure_quarantine_response(
 
 @router.post("/failure-quarantines/{case_id}/disposition")
 async def apply_failure_quarantine_terminal_disposition(
+    request: Request,
     case_id: str,
-    payload: FailureQuarantineDispositionRequest,
+    payload: FailureQuarantineDispositionRequest | SyncDecision,
     provider: ProviderContext = Depends(
         require_clinical_capability(ClinicalCapability.DOCUMENTS_REVIEW)
     ),
     db: AsyncSession = Depends(get_db_session),
+    x_consent_token: str | None = Header(default=None, alias="X-Consent-Token"),
 ):
     """Apply a human-only terminal operational disposition, never a clinical commit."""
     try:
+        if isinstance(payload, SyncDecision):
+            response = await reconcile_sync_ocr(
+                db,
+                case_id=_parse_uuid(case_id),
+                request=request,
+                provider=provider,
+                token=x_consent_token,
+                decision=payload,
+            )
+            await db.commit()
+            return response
         case = await apply_failure_quarantine_disposition(
             db,
+            request=request,
             case_id=_parse_uuid(case_id),
             provider=provider,
             disposition=payload.disposition,
@@ -1540,8 +1581,15 @@ async def apply_failure_quarantine_terminal_disposition(
     except FailureQuarantineError as exc:
         await db.rollback()
         raise _failure_quarantine_failure(exc) from exc
+    except HTTPException:
+        await db.rollback()
+        raise
     except Exception:
         await db.rollback()
+        if isinstance(payload, SyncDecision):
+            raise HTTPException(
+                503, detail={"error_code": "SYNC_RECONCILIATION_UNAVAILABLE"}
+            ) from None
         raise
 
 

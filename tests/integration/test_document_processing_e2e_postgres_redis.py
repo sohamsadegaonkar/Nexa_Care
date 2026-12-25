@@ -522,6 +522,18 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
             assert replay_commit.status_code == 200
             assert replay_commit.json()["provenance"] == "human_adjudicated"
 
+        # Simulate a restarted worker with no ORM state or pooled connections.
+        # A redelivered dispatch after publication cannot repeat extraction.
+        if recover_dispatch:
+            from app.services.pipeline_orchestrator import process_extraction_job
+
+            await factory.kw["bind"].dispose()
+            async with factory() as restarted:
+                assert not await worker.recover_one(restarted)
+                once = await process_extraction_job(str(job_id), restarted)
+                assert once["idempotent"] is True
+            assert provider_seam.calls == 1
+
         async with factory() as db:
             labs = (
                 (

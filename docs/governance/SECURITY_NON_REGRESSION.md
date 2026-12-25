@@ -1069,6 +1069,66 @@ expose operational activity as clinical access.
   and lease ownership at protected operations. Keep asynchronous multipage OCR
   off by default and clinical auto-commit disabled.
 
+**Round 1 acceptance criteria, 25 December 2026.** These are review gates.
+The new storage and reconciliation changes require independent verification.
+
+- Bind a delete to the exact owned generation. A changed generation, unresolved
+  hold, unknown retention state or failed precondition leaves the object alone.
+  Expiry alone grants no deletion authority. A missing acknowledgement requires
+  a fresh check of that generation before reporting completion. Test the native
+  Windows path as well as versioned S3 and conditional Azure operations.
+- Persist the dispatch binding before external synchronous OCR. Bind the
+  tenant, case or job, source, provider and attempt without storing source
+  bytes, OCR text, credentials or raw provider evidence in the dispatch ledger.
+  Leave legacy cases with incomplete bindings in quarantine. A timeout,
+  elapsed lease or expired idempotency record never proves non-submission.
+- Recheck clinical review authority, request scope, live consent, erasure and
+  record ownership before returning a decision, including on idempotent replay.
+  Bind the decision to the reviewing actor, exact attempt and current version.
+  Require independently confirmed provider evidence. Persist one decision and
+  its scoped audit atomically. Both confirmed outcomes remain quarantined.
+  Reconciliation cannot authorize a new submission or clinical publication.
+- Separate the review deadline, retry window and storage retention schedule.
+  Review dispatch records alongside erasure, legal holds and backup recovery.
+  A missing or expired binding must leave processing blocked. Do not introduce
+  an automatic purge or indefinite retention policy through this change.
+  Before rollout document the minimum retained fields, approved retention
+  schedule, erasure treatment and evidence of safe expiry and restore.
+
+**Replay and retention evidence.** Both `failure_quarantine.py` and
+`provider_ocr_reconciliation.py` must check current scope, consent, erasure and
+original reviewer before returning a previous decision. Verify the matching
+outbox event, including the chain partition and full payload, on decision and
+replay. An ignored insert conflict cannot establish a durable audit.
+For an unconfirmed start retain the dispatch fence if the failure audit cannot
+be verified. A dispatch past its explicit expiry must not produce a review
+handle or authorize a decision or replay. Neither absence nor expiry permits
+another submission. See the [dispatch retention review](../runbooks/PROVIDER_RETENTION_AND_SYNC_OCR.md)
+and `tests/integration/test_failure_quarantine_replay.py`,
+`tests/integration/test_provider_ocr_reconciliation.py` and
+`tests/test_quarantine_audit_integrity.py`.
+
+**Independent review against #116 and #119, 25 December 2026.**
+The comparison from `7c541d4` to `bc3ca48` includes `7d82bcf`. A synthetic
+revoked grant reproduced the old early return on the latter commit. The
+corrected route denied the same replay before returning the stored decision.
+Use the following regression gates for the combined candidate.
+
+| Controls | Boundary and evidence |
+| --- | --- |
+| SEC-002, SEC-017, SEC-023, SEC-041, REG-C01 | The authenticated hospital scopes the locked job and case. Refresh the reviewer session and affiliation after waits. Validate the original actor, current operation, patient, consent and erasure before returning metadata or an idempotency conflict. Exercise the real lock waits in `test_failure_quarantine_replay.py`. No contact mutation is in scope. |
+| SEC-006, SEC-007, SEC-008, SEC-009, REG-C02 | Verify outbox contents, tenant partition and delivery state under lock. Check one disposition on replay. Verify both recovery event types stay outside patient history before pagination, and check predecessor links and tenant isolation in `test_runtime_postgres.py`. A staged row alone cannot prove delivery. |
+| SEC-011, SEC-013, SEC-054, REG-C05 | Reject uncertain generations and holds. Bind Windows receipts to the open handle and check file identity again after closing it. Keep the archive directory private to the service. Use `test_provider_local_archive_roundtrip.py`, `test_provider_retention.py` and `test_provider_recovery.py`. Retain only scoped operational evidence. Restrict access to linkable dispatch metadata. |
+| SEC-026, SEC-027, REG-C03 | A provider attestation cannot supply clinical content. Test a single remote invocation, lost acknowledgements, audit rollback and held terminal outcomes in `test_provider_ocr_reconciliation.py`. Exercise human publication and restarted worker readback in `test_document_processing_e2e_postgres_redis.py`. |
+
+The Windows probe removed 97 of 100 unchanged ciphertexts on the published
+revision and 100 of 100 after the local correction. Both kept all 100
+replacements. This check uses synthetic files and does not certify atomic
+unlink against an external writer. Offline SDK transports do not establish
+live retention, version visibility or KMS destruction. Keep independent
+provider confirmation, retention schedules, restored-copy handling, capacity
+and live controls open for qualification. No regulatory status changes here.
+
 **Enforcement and evidence.** See `app/services/provider_object_receipts.py`,
 `provider_archive_recovery.py`, `textract_source_staging.py`, `provider_ingestion_worker.py`,
 `pipeline_orchestrator.py` and `textract_async_runtime.py`. Adversarial tests in

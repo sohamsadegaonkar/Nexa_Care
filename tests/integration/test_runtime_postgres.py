@@ -425,8 +425,11 @@ async def test_access_history_query_completes_promptly_on_real_postgres(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "recovery_event", ["PROVIDER_OBJECT_RECOVERY", "PROVIDER_OBJECT_RECOVERY_REQUESTED"]
+)
 async def test_object_recovery_is_tenant_scoped_and_excluded_before_pagination(
-    postgres_engine, monkeypatch
+    postgres_engine, monkeypatch, recovery_event
 ):
     url = postgres_engine.url
     if (
@@ -461,7 +464,7 @@ async def test_object_recovery_is_tenant_scoped_and_excluded_before_pagination(
         assert await append_audit_log(
             audit_context=scope,
             actor_uid=worker,
-            event_type="PROVIDER_OBJECT_RECOVERY",
+            event_type=recovery_event,
             target_id=target,
             status="SUCCESS",
             idempotency_key=recovery_key,
@@ -469,7 +472,7 @@ async def test_object_recovery_is_tenant_scoped_and_excluded_before_pagination(
 
     events = await read_audit_events(target, audit_context=scope)
     assert [row["event_type"] for row in events] == [
-        "PROVIDER_OBJECT_RECOVERY",
+        recovery_event,
         "PATIENT_RECORD_READ_SUCCESS",
     ]
     assert events[0]["previous_hash"] == events[1]["record_hash"]
