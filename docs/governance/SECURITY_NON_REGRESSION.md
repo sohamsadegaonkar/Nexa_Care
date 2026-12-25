@@ -1214,3 +1214,16 @@ or pending block requires operator action. Report cleanup and lifecycle state
 separately. Destruction of a live key alone cannot establish historical backup
 irrecoverability. The erasure API must leave that flag false without independent
 evidence covering backups and restoration.
+
+## Local pooling and isolated restore qualification (25 December 2026)
+
+For SEC-006, SEC-007 and SEC-054, reuse a local PostgreSQL session only after
+transaction rollback and a successful session reset. Discard failed connections.
+Exhaustion must never authorize deletion without an independent durable audit
+request. Keep hosted pooling disabled pending separate capacity and isolation review.
+
+Keep restored data disconnected from readers and workers until a trusted current
+erasure registry and independently verified audit checkpoints are reconciled.
+A consistent but older chain is insufficient. Missing evidence, restored patient
+keys for blocked patients, and unverified history keep the restore on hold.
+See the [synthetic drill](../runbooks/ROUND1_POOL_RESTORE.md) for scope and limits.
