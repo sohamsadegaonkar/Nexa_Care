@@ -124,8 +124,8 @@ GET /api/v2/patient/{patient_id}/record
 
 ### Emergency Access
 ```bash
-POST /api/v2/consent/break-glass/issue
-# Issues short-lived emergency token
+POST /api/v2/consent/break-glass/discovered/issue
+# Requires a clinician-bound, one-use discovery handle
 ```
 
 ---

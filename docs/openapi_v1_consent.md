@@ -23,27 +23,16 @@ Use the consent-first flow instead:
 ---
 
 ### 2. Issue Break-Glass Consent
-**POST** `/api/v2/consent/break-glass/issue`
+**POST** `/api/v2/consent/break-glass/discovered/issue`
 
-**Request Body**:
-```json
-{
-  "patient_uuid": "uuid",
-  "hospital_id": "string",
-  "clinician_id": "string",
-  "reason": "string",
-  "justification": "string"
-}
-```
+Submit the authenticated session's one-use `discovery_handle`, a controlled
+`reason_code`, mandatory `justification` and purpose `EMERGENCY` in the JSON
+body. Do not send a patient, clinician or hospital ID in the body.
 
-**Response** (201):
-```json
-{
-  "consent_token": "string",
-  "consent_assurance": "bypassed_emergency",
-  "expires_at": "datetime"
-}
-```
+HTTP 200 returns the server-resolved `patient_id`, `consent_token`, `expires_at`,
+`approved_scope`, `policy_version` and `authorization_ref`. The direct UUID
+issuer denies admitted requests with HTTP 403. See the
+[migration and rollback plan](runbooks/EMERGENCY_DISCOVERY_MIGRATION.md).
 
 ---
 

@@ -1828,28 +1828,6 @@ export const NexaApiClient = {
     )
   },
 
-  /** Issue a break-glass emergency consent token (audited, rate-limited). */
-  breakGlassIssue(payload: {
-    patient_id: string
-    reason_code: string
-    justification: string
-    requested_scope?: string[]
-  }): Promise<{
-    consent_token: string
-    expires_at: string
-    approved_scope: string[]
-    policy_version: string
-    authorization_ref: string
-  }> {
-    return request<{
-      consent_token: string
-      expires_at: string
-      approved_scope: string[]
-      policy_version: string
-      authorization_ref: string
-    }>('/api/v2/consent/break-glass/issue', { method: 'POST', body: JSON.stringify(payload) })
-  },
-
   /** Issue emergency authority for the patient resolved by a one-use discovery capability (audited, rate-limited). */
   breakGlassDiscoveredIssue(payload: {
     discovery_handle: string

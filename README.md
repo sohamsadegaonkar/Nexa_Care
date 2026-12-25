@@ -63,7 +63,7 @@ yarn native     # Expo dev server
 - **NFC scan** → `POST /api/v2/nfc/resolve` returns only an opaque `discovery_handle` and `expires_at`; it never returns a patient identifier, redirect result, or clinical data.
 - **Routine consent** → `POST /api/v2/consent/request` accepts the expiring, memory-only `discovery_handle` and creates a 120-second patient approval challenge. After approval, the provider calls `POST /api/v2/consent/{request_id}/claim-access` once to receive the patient ID and scoped capability. Direct routine issuers are retired.
 - **Patient record** → `GET /api/v2/patient/{patient_id}/record` with `X-Consent-Token` and `X-Consent-Purpose` returns a scoped record.
-- **Emergency break-glass** → `POST /api/v2/consent/break-glass/issue` issues a short-lived, audited emergency token.
+- **Emergency break-glass** → `POST /api/v2/consent/break-glass/discovered/issue` requires a single-use discovery handle. See the [migration plan](docs/runbooks/EMERGENCY_DISCOVERY_MIGRATION.md).
 - **Patient self-consent** (v1) → `POST /request-consent` and `GET /view-record/*` now also run through `ConsentEngine` with a synthetic `patient:self` actor.
 
 ## Project structure
