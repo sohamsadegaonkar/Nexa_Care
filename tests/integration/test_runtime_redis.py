@@ -239,3 +239,30 @@ async def test_patient_session_rejects_subject_or_epoch_confusion(real_redis):
                 session_key,
                 f"nexa:patient_session_epoch:{patient_id}",
             )
+
+
+@pytest.mark.asyncio
+async def test_mfa_shadow_atomic_window_and_replay_independence(real_redis):
+    """Use only the disposable Redis fixture, with unique synthetic accounts."""
+    from app.services.provider_auth_service import _consume_totp_counter
+    from app.services.provider_mfa_anomaly import FailureWindow, Signal
+
+    provider, peer = uuid.uuid4(), uuid.uuid4()
+    window = FailureWindow(real_redis, bytes(range(32)), 5, 60)
+    key = window.key(provider)
+    try:
+        outcomes = await asyncio.gather(*(window.observe(provider) for _ in range(20)))
+        assert outcomes.count(Signal.CROSSING) == 1
+        assert outcomes.count(Signal.ABOVE) == 15
+        assert await window.observe(peer) is Signal.BELOW
+        assert 0 < await real_redis.ttl(key) <= 60
+        await real_redis.expire(key, 15)
+        assert await window.observe(provider) is Signal.ABOVE
+        assert 0 < await real_redis.ttl(key) <= 15
+        assert await _consume_totp_counter(provider, 1, real_redis)
+        await real_redis.delete(key)
+        assert await window.observe(provider) is Signal.BELOW
+        assert not await _consume_totp_counter(provider, 1, real_redis)
+    finally:
+        for item in (key, window.key(peer), f"mfa_totp_used:{provider}:1"):
+            await real_redis.delete(item)

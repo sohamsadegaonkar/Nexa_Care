@@ -1303,3 +1303,19 @@ erasure registry and independently verified audit checkpoints are reconciled.
 A consistent but older chain is insufficient. Missing evidence, restored patient
 keys for blocked patients, and unverified history keep the restore on hold.
 See the [synthetic drill](../runbooks/ROUND1_POOL_RESTORE.md) for scope and limits.
+
+## Provider MFA shadow evaluation (#103, 25 December 2026)
+
+SEC-017, SEC-041 and REG-C01/C02 require server-bound identity, replay
+protection, audit integrity and separation from clinical authorization.
+A failure observation may neither grant assurance nor deny care. Linkable
+window keys stay out of logs. No account-wide enforcement is enabled.
+
+After provider login MFA verification, require a durable
+`PROVIDER_MFA_LOGIN_VERIFIED` event before session creation. Keep
+`PROVIDER_LOGIN_SUCCEEDED` after creation. Withhold the bearer or cookie
+on ledger failure and attempt revocation if the second write fails. This is
+not an atomic transaction across stores. Test with
+`tests/test_provider_mfa_anomaly.py` and the shadow test in
+`tests/integration/test_runtime_redis.py`. See the
+[rollout review](../runbooks/PROVIDER_MFA_SHADOW.md) before any activation.

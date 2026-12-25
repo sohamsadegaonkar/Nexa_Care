@@ -19,6 +19,7 @@ from app.core.security import decrypt_mfa_secret
 from app.models.provider import ProviderCredential, ProviderIdentity
 from app.observability.audit_ledger import append_audit_log_or_503
 from app.security.audit_context import AuditContext, AuditDomain
+from app.services.provider_mfa_anomaly import observe_rejection
 from app.services.provider_auth_service import (
     mark_provider_session_mfa_verified,
     resolve_provider_session_context,
@@ -107,6 +108,7 @@ async def verify_action_mfa(
         valid_totp = False
 
     if not valid_totp:
+        await observe_rejection(principal.provider_id)
         raise HTTPException(status_code=401, detail={"error_code": "INVALID_MFA_CODE"})
 
     # Revalidate that the session is still active and bound in Redis

@@ -1144,25 +1144,42 @@ async def provider_mfa_verify(
             detail=_detail_for_failure(result.failure),
         )
 
-    response = await _issue_login_response(
-        result.context,
-        user_agent,
-        client_ip,
-        mfa_verified_at=datetime.now(timezone.utc),
-    )
-    await append_audit_log(
+    # Verification and session creation are distinct. Never claim a successful
+    # login if the session store fails, or mint a session without an audit.
+    verified_at = datetime.now(timezone.utc)
+    if not await append_audit_log(
         audit_context=current_audit_context(AuditDomain.AUTH),
         actor_uid=result.context.actor_uid,
-        event_type="PROVIDER_LOGIN_SUCCEEDED",
+        event_type="PROVIDER_MFA_LOGIN_VERIFIED",
         target_id=str(result.context.hospital.hospital_id),
         status="SUCCESS",
-        metadata={
-            "provider_uid": result.context.actor_uid,
-            "hospital_id": str(result.context.hospital.hospital_id),
-            "expires_at": response.expires_at.isoformat(),
-            "mfa_verified": True,
-        },
+    ):
+        raise HTTPException(
+            503, detail={"error_code": "PROVIDER_MFA_AUDIT_UNAVAILABLE"}
+        )
+    response = await _issue_login_response(
+        result.context, user_agent, client_ip, mfa_verified_at=verified_at
     )
+    recorded = False
+    try:
+        recorded = await append_audit_log(
+            audit_context=current_audit_context(AuditDomain.AUTH),
+            actor_uid=result.context.actor_uid,
+            event_type="PROVIDER_LOGIN_SUCCEEDED",
+            target_id=str(result.context.hospital.hospital_id),
+            status="SUCCESS",
+            metadata={
+                "provider_uid": result.context.actor_uid,
+                "hospital_id": str(result.context.hospital.hospital_id),
+                "expires_at": response.expires_at.isoformat(),
+                "mfa_verified": True,
+            },
+        )
+    finally:
+        if not recorded:
+            await delete_provider_session_token(response.access_token)
+    if not recorded:
+        raise HTTPException(503, detail={"error_code": "PROVIDER_MFA_AUDIT_UNAVAILABLE"})
     return response
 
 

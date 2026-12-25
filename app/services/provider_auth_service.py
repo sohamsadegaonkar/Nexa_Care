@@ -29,6 +29,7 @@ from app.core.security import (
     hash_client_ip,
     hash_user_agent,
 )
+from app.services.provider_mfa_anomaly import observe_rejection
 from app.models.provider import (
     AffiliationType,
     HospitalRegistry,
@@ -829,14 +830,11 @@ async def complete_mfa_login(
         return ProviderAuthResult(None, ProviderAuthFailure.MFA_NOT_CONFIGURED)
 
     accepted_counter = _matched_totp_counter(mfa_secret, totp_code)
-    if accepted_counter is None:
+    if accepted_counter is None or not await _consume_totp_counter(
+        provider_id, accepted_counter
+    ):
         count = await _record_failed_mfa_attempt(provider_id, ip_hash)
-        if count >= _MAX_FAILED_MFA_ATTEMPTS:
-            return ProviderAuthResult(None, ProviderAuthFailure.MFA_RATE_LIMITED)
-        return ProviderAuthResult(None, ProviderAuthFailure.MFA_INVALID_CODE)
-
-    if not await _consume_totp_counter(provider_id, accepted_counter):
-        count = await _record_failed_mfa_attempt(provider_id, ip_hash)
+        await observe_rejection(provider_id)
         if count >= _MAX_FAILED_MFA_ATTEMPTS:
             return ProviderAuthResult(None, ProviderAuthFailure.MFA_RATE_LIMITED)
         return ProviderAuthResult(None, ProviderAuthFailure.MFA_INVALID_CODE)
