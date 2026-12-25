@@ -28,10 +28,6 @@ vi.mock('@tamagui/lucide-icons', () => {
   }
 })
 
-vi.mock('./ProviderDocumentInventory', () => ({
-  ProviderDocumentInventory: () => 'Authorized patient document inventory',
-}))
-
 vi.mock('./ProviderAuthContext', () => ({
   useProviderAuth: () => ({
     providerId: 'provider-1',
@@ -274,10 +270,13 @@ describe('PatientRecordViewerScreen capability handoff', () => {
     vi.spyOn(NexaApiClient, 'getPatientTimeline').mockResolvedValue({
       patient_id: 'patient-1', events: [], next_cursor: null,
     })
+    vi.spyOn(NexaApiClient, 'getProviderPatientDocuments').mockResolvedValue({
+      items: [], next_cursor: null,
+    })
     renderWithTamagui(<PatientRecordViewerScreen />)
     await screen.findByText('Patient Record')
     fireEvent.click(screen.getByText('Documents'))
-    expect(await screen.findByText('Authorized patient document inventory')).toBeTruthy()
+    expect(await screen.findByText(/No document references recorded/)).toBeTruthy()
     expect(screen.queryByText('External Health Summary & Diagnostic Report')).toBeNull()
     expect(screen.queryByText('Clinician verified')).toBeNull()
     expect(screen.queryByText('+ Add External Record')).toBeNull()
@@ -304,7 +303,7 @@ describe('authorized history continuation', () => {
       patient_id: 'patient-1',
       pii: { patient_name: '[REDACTED]', phone: '', aadhaar_abha_id: '' },
       clinical_summary: {
-        blood_group: '', allergies: [], chronic_conditions: [], active_medications: [],
+        blood_group: '', allergies: ['Synthetic allergy'], chronic_conditions: [], active_medications: [],
       },
       shard_scope: 'clinical',
     })
@@ -316,6 +315,56 @@ describe('authorized history continuation', () => {
     await screen.findByText('Latest report')
     return view
   }
+
+  async function failOlderDocuments(error: ApiError) {
+    vi.spyOn(NexaApiClient, 'getPatientTimeline').mockResolvedValue(first)
+    const documents = vi.spyOn(NexaApiClient, 'getProviderPatientDocuments')
+      .mockResolvedValueOnce({
+        items: [{
+          document_id: 'doc-1', document_type: 'LAB_REPORT',
+          uploaded_at: '2026-09-10T12:00:00Z',
+          source_origin: 'patient_imported_external',
+          verification_status: 'patient_reviewed_not_clinician_verified',
+          original_access: 'separate_authorization_required',
+        }],
+        next_cursor: 'older-documents',
+      })
+      .mockRejectedValueOnce(error)
+    await openTimeline()
+    fireEvent.click(screen.getByText('Documents'))
+    await screen.findByText('LAB REPORT')
+    expect(screen.getByText('ALLERGIES: Synthetic allergy')).toBeTruthy()
+    fireEvent.click(screen.getByText('Load older documents'))
+    expect(documents).toHaveBeenNthCalledWith(
+      2, 'patient-1', 'memory-only', 'hospital-1', 'older-documents'
+    )
+    return documents
+  }
+
+  it('clears the viewer and grant when document pagination reports erasure', async () => {
+    await failOlderDocuments(new ApiError('Erased', 410, 'PATIENT_DATA_ERASED', false))
+    await screen.findByText('Access Error')
+    expect(clearAccessGrant).toHaveBeenCalledOnce()
+    expect(screen.queryByText('LAB REPORT')).toBeNull()
+    expect(screen.queryByText('Load older documents')).toBeNull()
+    expect(screen.queryByText('Retry document list')).toBeNull()
+    expect(screen.queryByText('ALLERGIES: Synthetic allergy')).toBeNull()
+    expect(screen.queryByText('Timeline')).toBeNull()
+    expect(screen.queryByText('Latest report')).toBeNull()
+  })
+
+  it('keeps the authorized viewer usable after a transient document failure', async () => {
+    const documents = await failOlderDocuments(new ApiError('Unavailable', 503, 'UNAVAILABLE', true))
+    await screen.findByText('Retry document list')
+    expect(screen.getByText('LAB REPORT')).toBeTruthy()
+    expect(screen.getByText('ALLERGIES: Synthetic allergy')).toBeTruthy()
+    documents.mockResolvedValueOnce({ items: [], next_cursor: null })
+    fireEvent.click(screen.getByText('Retry document list'))
+    await screen.findByText(/No document references recorded/)
+    fireEvent.click(screen.getByText('Timeline'))
+    await screen.findByText('Latest report')
+    expect(clearAccessGrant).not.toHaveBeenCalled()
+  })
 
   it('retries the same cursor and goes back without retaining earlier rows', async () => {
     const read = vi.spyOn(NexaApiClient, 'getPatientTimeline')

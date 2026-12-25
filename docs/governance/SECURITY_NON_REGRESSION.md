@@ -1095,6 +1095,16 @@ The new storage and reconciliation changes require independent verification.
   Before rollout document the minimum retained fields, approved retention
   schedule, erasure treatment and evidence of safe expiry and restore.
 
+**Blocked dispatch recovery (PR #120).** A rolled-back claim cannot count as
+progress. The worker advances past its creation time and job ID in the existing
+queue order, allowing other eligible rows to proceed. After a 60-second
+cooldown, return to the oldest due row on progress or at the end of the scan.
+The cursor is per worker and may reset on restart. It confers no authority.
+Never renew the lease, modify the original dispatch binding, retry OCR or
+bypass the audit requirement to resolve a conflict. Verify a persistent
+dead letter, a second due job and subsequent audit repair in
+`tests/integration/test_provider_ocr_reconciliation.py`.
+
 **Replay and retention evidence.** Both `failure_quarantine.py` and
 `provider_ocr_reconciliation.py` must check current scope, consent, erasure and
 original reviewer before returning a previous decision. Verify the matching
@@ -1274,6 +1284,12 @@ or pending block requires operator action. Report cleanup and lifecycle state
 separately. Destruction of a live key alone cannot establish historical backup
 irrecoverability. The erasure API must leave that flag false without independent
 evidence covering backups and restoration.
+
+A clinician document inventory response of HTTP 410 is terminal, like 401 or
+403. Clear prior rows, pagination state, the in-memory grant, summary and
+timeline immediately, even when an older page fails. A transient 503 remains
+retryable. Verify both paths with synthetic pagination in
+`PatientRecordViewerScreen.test.tsx`.
 
 ## Local pooling and isolated restore qualification (25 December 2026)
 

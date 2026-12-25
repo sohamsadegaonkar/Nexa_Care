@@ -545,3 +545,91 @@ async def test_http_case_binding_and_closed_input_contract(flow, held):
         assert (await client.post(target, json=payload)).json() == resolved.json()
         assert held.consent.await_args.kwargs["token"] == "synthetic"
     await assert_durable(flow, held, resolved=True)
+
+
+async def test_blocked_dispatch_yields_to_peer_until_audit_repaired(
+    flow, held, monkeypatch
+):
+    from datetime import timedelta
+
+    from tests.helpers.provider_source import synthetic_pdf
+
+    first = held.job.id
+    second = uuid.UUID(
+        (await flow.upload("peer-upload", synthetic_pdf("peer")))["job_id"]
+    )
+    assert first != second
+    async with flow.factory() as db:
+        result = await pipeline.process_extraction_job(str(second), db)
+        assert result["error_code"] == worker.SYNC_UNCONFIRMED
+    assert flow.ocr.await_count == 2
+
+    # Recreate the durable in-flight rows with real, matching dispatch receipts.
+    # Expire both leases without changing their signed start timestamps.
+    # Only the synchronous path uses the tenant-scoped due_jobs fixture.
+    monkeypatch.setattr(worker, "_recover_submission", AsyncMock(return_value=False))
+    monkeypatch.setattr(worker, "LEASE", timedelta(0))
+    params = {"tenant": str(flow.tenant), "key": f"extraction:{first}:1:unconfirmed"}
+    async with flow.factory.begin() as db:
+        for job_id in (first, second):
+            job = await db.get(ExtractionJob, job_id)
+            job.status = "extracting"
+            job.error_code = worker.SYNC_IN_FLIGHT
+            job.completed_at = None
+        await db.execute(
+            text("""
+                UPDATE audit_outbox SET status='dead_letter'
+                WHERE tenant_id=:tenant AND idempotency_key=:key
+            """),
+            params,
+        )
+
+    clock = 100.0
+    monkeypatch.setattr(worker, "monotonic", lambda: clock)
+    sweep = worker._RecoverySweep()
+
+    async def cycle():
+        async with flow.factory() as db:
+            return await worker.recover_one(db, sweep=sweep)
+
+    with pytest.raises(worker._RecoveryDeferred):
+        await cycle()
+    assert sweep.after == (held.job.created_at, first)
+    assert 0 < sweep.retry_at - clock <= 60
+    assert await cycle()
+    assert not await cycle()
+    async with flow.factory() as db:
+        blocked = await db.get(ExtractionJob, first)
+        assert blocked.status == "extracting"
+        assert blocked.error_code == worker.SYNC_IN_FLIGHT
+        assert blocked.processing_started_at == held.job.processing_started_at
+        assert blocked.attempt_count == 1
+        assert (
+            await db.get(ExtractionJob, second)
+        ).error_code == worker.SYNC_UNCONFIRMED
+
+    # The conflict persists across a retry. Only the synthetic repair permits
+    # the original job to reach manual review.
+    clock = sweep.retry_at
+    with pytest.raises(worker._RecoveryDeferred):
+        await cycle()
+    async with flow.factory.begin() as db:
+        await db.execute(
+            text("""
+                UPDATE audit_outbox SET status='pending'
+                WHERE tenant_id=:tenant AND idempotency_key=:key
+            """),
+            params,
+        )
+    assert not await cycle()
+    clock = sweep.retry_at
+    assert await cycle()
+    assert sweep.after is None
+    assert not await cycle()
+    async with flow.factory() as db:
+        recovered = await db.get(ExtractionJob, first)
+        assert recovered.status == "quarantined"
+        assert recovered.error_code == worker.SYNC_UNCONFIRMED
+        assert recovered.attempt_count == 1
+        assert await sync.pending_sync_case(db, recovered) == held.case_id
+    assert flow.ocr.await_count == 2

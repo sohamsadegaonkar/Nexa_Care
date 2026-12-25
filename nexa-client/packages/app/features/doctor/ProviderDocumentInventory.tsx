@@ -46,7 +46,7 @@ export function ProviderDocumentInventory({
       setCursor(page.next_cursor)
     } catch (caught) {
       if (requestVersion.current !== version) return
-      if (caught instanceof ApiError && (caught.status === 401 || caught.status === 403)) {
+      if (caught instanceof ApiError && [401, 403, 410].includes(caught.status)) {
         setAuthorizationDenied(true)
         setItems([])
         setCursor(null)

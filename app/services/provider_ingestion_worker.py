@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from time import monotonic
 
-from sqlalchemy import Select, and_, func, or_, select
+from sqlalchemy import Select, and_, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models.pipeline import (
@@ -217,16 +219,50 @@ async def _recover_submission(db: AsyncSession) -> bool:
     return True
 
 
-async def recover_one(db: AsyncSession) -> bool:
+# Scheduling hints only. Never renew an expired lease or rewrite the start
+# time bound to a synchronous dispatch. A restart may retry the audit early.
+_DEFER_SECONDS = 60.0
+
+
+@dataclass
+class _RecoverySweep:
+    # Keep constant space even if many consecutive rows are blocked.
+    after: tuple[datetime, uuid.UUID] | None = None
+    retry_at: float = 0.0
+
+
+class _RecoveryDeferred(Exception):
+    """The claim rolled back without advancing the job."""
+
+
+async def recover_one(db: AsyncSession, *, sweep: _RecoverySweep | None = None) -> bool:
     from app.services.pipeline_orchestrator import process_extraction_job
 
     if await _recover_submission(db):
         return True
-    job = await db.scalar(due_jobs())
+    query = due_jobs()
+    if sweep is not None and sweep.after is not None:
+        # Finish scanning past consecutive blocked rows even if the first
+        # cooldown elapsed. Restart at the oldest row after progress or end.
+        job = await db.scalar(query.where(tuple_(Job.created_at, Job.id) > sweep.after))
+        if job is None and monotonic() >= sweep.retry_at:
+            sweep.after = None
+            job = await db.scalar(query)
+    else:
+        job = await db.scalar(query)
     if job is None:
         return False
     # The row lock remains held through the orchestrator's claim transaction.
-    await process_extraction_job(str(job.id), db)
+    position = (job.created_at, job.id)  # Rollback expires ORM state.
+    result = await process_extraction_job(str(job.id), db)
+    if result.get("status") == "lease_lost" or result.get("idempotent"):
+        if sweep is None:
+            return False
+        sweep.after = position
+        sweep.retry_at = monotonic() + _DEFER_SECONDS
+        raise _RecoveryDeferred
+    if sweep is not None and monotonic() >= sweep.retry_at:
+        sweep.after = None
     return True
 
 
@@ -237,6 +273,7 @@ async def run_provider_ingestion(
     from app.services.provider_archive_recovery import reconcile_archives
     from app.services.document_storage import get_document_storage
 
+    sweep = _RecoverySweep()
     next_sweep = 0.0
     while not shutdown.is_set():
         now = asyncio.get_running_loop().time()
@@ -253,11 +290,20 @@ async def run_provider_ingestion(
                 logger.warning("provider_archive_cleanup_deferred")
         try:
             async with factory() as db:
-                worked = await recover_one(db)
-            record_worker_success("provider_ingestion")
+                worked = await recover_one(db, sweep=sweep)
+            if worked or sweep.after is None:
+                record_worker_success("provider_ingestion")
             if worked:
                 continue
             delay = 5.0
+        except _RecoveryDeferred as exc:
+            # Keep the worker responsive to peers. Back off the row for
+            # longer than the worker and never report a rollback as success.
+            delay, should_log = record_worker_failure(
+                "provider_ingestion", exc, max_delay_seconds=1.0
+            )
+            if should_log:
+                logger.warning("provider_ingestion_claim_deferred")
         except Exception as exc:
             delay, should_log = record_worker_failure("provider_ingestion", exc)
             if should_log:
