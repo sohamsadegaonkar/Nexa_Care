@@ -121,11 +121,19 @@ async def _remove_commit_failure(
     await db.commit()
 
 
-@pytest.mark.parametrize("recover_dispatch", [False, True], ids=["inline", "worker-readback"])
+@pytest.mark.parametrize(
+    "recover_dispatch,block_before_dispatch",
+    [
+        pytest.param(False, None, id="inline"),
+        pytest.param(True, None, id="worker-readback"),
+        pytest.param(True, "revoke", id="worker-revoked"),
+        pytest.param(True, "erase", id="worker-erased"),
+    ],
+)
 @pytest.mark.asyncio
 @scanner_patch()
 async def test_document_processing_http_to_human_adjudicated_clinical_record(
-    local_loop_services, monkeypatch, recover_dispatch
+    local_loop_services, monkeypatch, recover_dispatch, block_before_dispatch
 ):
     """Qualify one complete synthetic document from HTTP upload to clinical truth."""
 
@@ -260,11 +268,67 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
                 assert provider_seam.calls == 0
                 # Isolate the worker from unrelated jobs in the shared CI database.
                 due = worker.due_jobs
-                monkeypatch.setattr(worker, "due_jobs", lambda: due().where(ExtractionJob.id == job_id))
+                monkeypatch.setattr(
+                    worker, "due_jobs", lambda: due().where(ExtractionJob.id == job_id)
+                )
+                if block_before_dispatch:
+                    files = list(Path(storage_root.name).rglob("*.bin"))
+                    assert len(files) == 1
+                    ciphertext = files[0].read_bytes()
+                    assert ciphertext and document_bytes not in ciphertext
+                    if block_before_dispatch == "revoke":
+                        await invalidate_request(request_id)
+                        expected = "DELEGATED_WORKFLOW_BINDING_INVALID"
+                    else:
+                        from app.security.erasure_registry import create_tombstone
+
+                        async with factory.begin() as writer:
+                            await create_tombstone(
+                                writer,
+                                patient_ref=str(patient_id),
+                                tenant_id=str(hospital_id),
+                                wrapping_key_type="patient",
+                            )
+                        expected = "DELEGATED_ERASURE_ACCESS_BLOCKED"
                 async with factory() as recovery_db:
                     assert await worker.recover_one(recovery_db)
                 async with factory() as next_db:
                     assert await next_db.scalar(worker.due_jobs()) is None
+                    if block_before_dispatch:
+                        job = await next_db.get(ExtractionJob, job_id)
+                        assert job.status == "quarantined" and not job.retryable
+                        assert job.error_code == expected and job.attempt_count == 0
+                        assert not await next_db.scalar(
+                            select(ExtractionCandidateRecord.id).where(
+                                ExtractionCandidateRecord.job_id == job_id
+                            )
+                        )
+                        assert not await next_db.scalar(
+                            select(LabResult.patient_id).where(
+                                LabResult.patient_id == patient_id
+                            )
+                        )
+                        assert (
+                            await next_db.scalar(
+                                text("""SELECT count(*) FROM public.audit_outbox
+                                    WHERE tenant_id=:tenant AND patient_id=:patient
+                                      AND event_type='DELEGATED_CLINICAL_TRUST_DENIED'
+                                      AND payload->>'target_id'=:job
+                                      AND payload->'metadata'->>'error_code'=:reason"""),
+                                dict(
+                                    tenant=str(hospital_id),
+                                    patient=str(patient_id),
+                                    job=str(job_id),
+                                    reason=expected,
+                                ),
+                            )
+                            == 1
+                        )
+                if block_before_dispatch:
+                    assert provider_seam.calls == 0
+                    assert files[0].read_bytes() == ciphertext
+                    await _drain_qualification_outbox(factory)
+                    return
                 assert provider_seam.calls == 1
 
             # BackgroundTasks executes the real orchestrator; poll only as a bounded
@@ -615,13 +679,7 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
 
         # Drain this run's durable audit records so the shared disposable
         # database remains clean for the next qualification invocation.
-        async with factory() as db:
-            for worker_attempt in range(4):
-                processed = await process_outbox_batch(
-                    db, worker_id=f"e2e-qualification-{worker_attempt}"
-                )
-                if processed["claimed"] == 0:
-                    break
+        await _drain_qualification_outbox(factory)
 
         files = [path for path in Path(storage_root.name).rglob("*") if path.is_file()]
         assert files
@@ -645,6 +703,16 @@ async def test_document_processing_http_to_human_adjudicated_clinical_record(
         app.dependency_overrides.pop(get_db_session, None)
         storage_root.cleanup()
         reset_trusted_audit_scope(audit_token)
+
+
+async def _drain_qualification_outbox(factory):
+    async with factory() as db:
+        for worker_attempt in range(4):
+            processed = await process_outbox_batch(
+                db, worker_id=f"e2e-qualification-{worker_attempt}"
+            )
+            if processed["claimed"] == 0:
+                break
 
 
 async def _check_combined_history(client, redis, upload_grant, expected, monkeypatch):
