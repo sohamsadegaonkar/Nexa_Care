@@ -128,18 +128,6 @@ class RoutineConsentIssueRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
 
-class BreakGlassConsentIssueRequest(BaseModel):
-    """Legacy direct-UUID emergency contract retained during frontend migration."""
-
-    patient_id: str
-    reason_code: BreakGlassReasonCode
-    justification: str = Field(..., min_length=1, max_length=500)
-    requested_scope: list[str] | None = None
-    purpose: Literal["EMERGENCY"] = "EMERGENCY"
-
-    model_config = ConfigDict(frozen=True)
-
-
 class DiscoveredBreakGlassConsentIssueRequest(BaseModel):
     """Clinician emergency request bound to a one-use server discovery handle."""
 
@@ -396,62 +384,17 @@ async def _issue_break_glass_for_patient(
     )
 
 
-@router.post("/break-glass/issue", response_model=BreakGlassConsentIssueResponse)
+@router.post("/break-glass/issue", deprecated=True, status_code=status.HTTP_403_FORBIDDEN)
 async def issue_break_glass_consent_route(
-    request: Request,
-    payload: BreakGlassConsentIssueRequest,
-    background_tasks: BackgroundTasks,
-    db: AsyncSession = Depends(get_db_session),
     provider: ProviderContext = Depends(
         require_clinical_capability(ClinicalCapability.EMERGENCY_ATTEMPT)
     ),
 ):
-    """Legacy direct-patient UUID emergency endpoint.
-
-    Kept only for compatibility until the clinician UI migrates to the
-    discovery-bound contract. It must not be broadened or used by new UI code.
-    """
-
-    await _break_glass_limiter(request=request, provider_id=provider.actor_uid)
-    try:
-        justification, approved_scope, mfa_verified_at, mfa_age_seconds = (
-            await _prepare_break_glass_request(
-                request=request,
-                provider=provider,
-                reason_code=payload.reason_code,
-                justification_raw=payload.justification,
-                requested_scope=payload.requested_scope,
-            )
-        )
-        return await _issue_break_glass_for_patient(
-            request=request,
-            background_tasks=background_tasks,
-            db=db,
-            provider=provider,
-            patient_id=payload.patient_id,
-            reason_code=payload.reason_code,
-            justification=justification,
-            approved_scope=approved_scope,
-            mfa_verified_at=mfa_verified_at,
-            mfa_age_seconds=mfa_age_seconds,
-        )
-    except HTTPException:
-        raise
-    except UnsupportedClinicalCategoryError as err:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={"error_code": err.error_code, "category": err.category},
-        ) from err
-    except ValueError as err:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={"error_code": "BREAK_GLASS_POLICY_REJECTED"},
-        ) from err
-    except ConsentEngineUnavailable as err:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"error_code": "CONSENT_SERVICE_UNAVAILABLE"},
-        ) from err
+    """Deny direct issuance without parsing, looking up or echoing a patient."""
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"error_code": "BREAK_GLASS_DISCOVERY_REQUIRED"},
+    )
 
 
 @router.post(

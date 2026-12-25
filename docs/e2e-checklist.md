@@ -149,10 +149,9 @@ Each criterion is verified with a specific test or manual check that proves it w
 |------|--------|
 | **Criterion** | Doctor can invoke break-glass with a controlled reason code and mandatory justification; access expires in 15 minutes |
 | **Verification Method** | Manual: EmergencyAccessScreen + automated security tests |
-| **Test Evidence** | `POST /api/v2/consent/break-glass/issue` → `{ consent_token, expires_at }` with 900s TTL |
-| **Automated Coverage** | `tests/security/test_consent_expiry.py` + `tests/security/test_audit_coverage.py` |
-| **Manual Result** | ✅ PASS |
-| **Notes** | Rate limited: 3/provider/hour. Reason codes from controlled list (12 values). "Other" triggers mandatory review. Justification min 20 chars (50 for "other"). BREAK_GLASS badge in audit trail. After 15 min, token auto-expires → 403 on next access. |
+| **Required evidence** | `POST /api/v2/consent/break-glass/discovered/issue` with a valid one-use handle yields a scoped 900-second grant. Direct UUID issuance must fail. |
+| **Automated coverage** | `tests/test_emergency_direct_issuance.py`, `tests/test_discovered_break_glass.py`, `tests/test_break_glass_revoke.py`, `tests/security/test_consent_expiry.py` and `tests/security/test_audit_coverage.py` |
+| **Manual result** | Pending clinical validation of [cutover and fallback](runbooks/EMERGENCY_DISCOVERY_MIGRATION.md). |
 
 ---
 

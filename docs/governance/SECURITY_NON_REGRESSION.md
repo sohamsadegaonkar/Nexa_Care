@@ -218,6 +218,17 @@ and returns no snapshot. Controlled break-glass issuance and emergency-summary
 access remain the emergency path; revocation remains available to an
 authenticated provider after a trust suspension.
 
+**Emergency discovery boundary (#104, 25 December 2026).** For SEC-001,
+REG-C01 and REG-C02, a clinician session and a client-supplied UUID cannot
+authorize emergency access. The legacy issuer denies every admitted request
+before resolving a patient. No environment enables it. Only a server-resolved
+discovery capability can select the patient for emergency issuance. Preserve
+recent MFA, scoped reasons, rate limits, audit failure behavior and revocation.
+The change narrows emergency consent and access. It does not change identity
+evidence, patient data, storage, erasure, extraction or audit retention.
+Validate uniform denial, discovery, audit outage, expiry, replay and revocation
+before rollout. See [migration and rollback](../runbooks/EMERGENCY_DISCOVERY_MIGRATION.md).
+
 Delegated document work stores only non-secret initiation provenance. Its
 central recheck permits only explicitly active workflow states and reloads
 current provider/facility/affiliation trust plus the live document-processing

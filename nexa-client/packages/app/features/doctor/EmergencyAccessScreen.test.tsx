@@ -53,8 +53,6 @@ describe('EmergencyAccessScreen navigation', () => {
       approved_scope: ['clinical'],
       policy_version: 'synthetic-policy',
     })
-    const legacyIssue = vi.spyOn(NexaApiClient, 'breakGlassIssue')
-
     renderWithTamagui(<EmergencyAccessScreen />)
 
     fireEvent.change(screen.getByPlaceholderText('Nexa Patient ID'), {
@@ -83,7 +81,8 @@ describe('EmergencyAccessScreen navigation', () => {
         justification: 'Immediate assessment is necessary for a life-threatening condition.',
       })
     )
-    expect(legacyIssue).not.toHaveBeenCalled()
+    expect(NexaApiClient).not.toHaveProperty('breakGlassIssue')
+    expect(discoveredIssue.mock.calls[0]?.[0]).not.toHaveProperty('patient_id')
     expect(setAccessGrant).toHaveBeenCalledWith(
       expect.objectContaining({ patientId: 'server-resolved-patient' })
     )
