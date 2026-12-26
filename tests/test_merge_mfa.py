@@ -27,7 +27,7 @@ async def test_merge_challenge_flow(test_client, test_db, admin_token, admin_con
 
     # 2. Verify TOTP (Mocked)
     with (
-        patch("app.services.provider_auth_service.verify_totp_code", return_value=True),
+        patch("app.services.provider_auth_service._matched_totp_counter", return_value=41),
         patch("app.api.v2.auth_routes.decrypt_mfa_secret", return_value="secret"),
         patch("app.api.v2.auth_routes.select"),
     ):

@@ -1303,3 +1303,36 @@ erasure registry and independently verified audit checkpoints are reconciled.
 A consistent but older chain is insufficient. Missing evidence, restored patient
 keys for blocked patients, and unverified history keep the restore on hold.
 See the [synthetic drill](../runbooks/ROUND1_POOL_RESTORE.md) for scope and limits.
+
+## Provider MFA shadow evaluation (#103, 25 December 2026)
+
+SEC-017, SEC-041 and REG-C01/C02 require server-bound identity, replay
+protection, audit integrity and separation from clinical authorization.
+A failure observation may neither grant assurance nor deny care. Linkable
+window keys stay out of logs. No account-wide enforcement is enabled.
+
+After provider login MFA verification, require a durable
+`PROVIDER_MFA_LOGIN_VERIFIED` event before staging an inactive, bounded
+session. Require `PROVIDER_MFA_LOGIN_ACTIVATION_AUTHORIZED` before the atomic
+activation of that exact session. Activation authorization is not evidence
+that Redis activated the session or that the client received its credential.
+Only return a bearer or cookie after acknowledged activation. A failed
+completion audit leaves any residual provisional record unusable even if
+best-effort cleanup fails. A lost activation acknowledgement can leave an
+undisclosed but already-audited token until cleanup or expiry. This is still
+not a cross-store atomic transaction. Login and step-up audit idempotency keys
+must identify distinct server-generated attempts; client trace IDs are
+correlation only. Consume the pending-login token atomically and exactly once,
+including failed attempts. Match and consume the exact accepted TOTP step;
+never substitute a second clock evaluation. Compare-and-update only an
+unchanged live session without extending its TTL; never resurrect a revoked
+or expired session. Generic IP-rotation warnings omit linkable provider IDs
+and IP hashes. These corrections do not grant clinical authority.
+
+The observer remains disconnected; a stalled observation has a bounded
+synthetic wait and returns UNKNOWN without changing authentication.
+Tests: `tests/test_provider_mfa_anomaly.py`, `tests/test_provider_mfa_anomaly_observer.py`,
+`tests/test_auth_routes.py`, `tests/test_provider_mfa_action.py`,
+`tests/test_provider_auth_service.py`, and disposable Redis lifecycle tests.
+See the [rollout review](../runbooks/PROVIDER_MFA_SHADOW.md). This draft adds
+no migration, live account-wide enforcement, or new recovery policy.

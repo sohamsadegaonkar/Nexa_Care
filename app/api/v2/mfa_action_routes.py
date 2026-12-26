@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
@@ -19,6 +20,7 @@ from app.core.security import decrypt_mfa_secret
 from app.models.provider import ProviderCredential, ProviderIdentity
 from app.observability.audit_ledger import append_audit_log_or_503
 from app.security.audit_context import AuditContext, AuditDomain
+from app.services.provider_mfa_anomaly import observe_rejection
 from app.services.provider_auth_service import (
     mark_provider_session_mfa_verified,
     resolve_provider_session_context,
@@ -107,6 +109,7 @@ async def verify_action_mfa(
         valid_totp = False
 
     if not valid_totp:
+        await observe_rejection(principal.provider_id)
         raise HTTPException(status_code=401, detail={"error_code": "INVALID_MFA_CODE"})
 
     # Revalidate that the session is still active and bound in Redis
@@ -142,6 +145,8 @@ async def verify_action_mfa(
         event_type="PROVIDER_STEP_UP_MFA_VERIFIED",
         target_id=str(principal.provider_id),
         status="SUCCESS",
+        # Client-chosen trace IDs cannot identify an authorization attempt.
+        idempotency_key=f"provider_step_up_mfa:{uuid4().hex}",
         metadata={
             "assurance": "totp",
             "session_bound": True,

@@ -16,14 +16,17 @@ from app.api.v2.auth_routes import (
     ProviderLoginMfaRequiredResponse,
     ProviderLoginRequest,
     ProviderMfaVerifyRequest,
+    ProviderWebMfaRequest,
     _clear_web_auth_cookies,
     _set_web_auth_cookies,
     provider_login,
     provider_mfa_verify,
     provider_refresh,
     provider_web_login,
+    provider_web_mfa_verify,
 )
 from app.core.dependencies import get_current_provider
+from app.core.request_context import trace_id_var
 from app.models.provider import AffiliationType
 from app.models.provider_context import (
     AffiliationContext,
@@ -35,6 +38,7 @@ from app.services.provider_auth_service import (
     ProviderAuthFailure,
     ProviderAuthResult,
     _consume_totp_counter,
+    resolve_provider_session_context,
     verify_totp_code,
 )
 
@@ -323,15 +327,34 @@ class TestMfaFlow(unittest.TestCase):
 
     @patch("app.api.v2.auth_routes.append_audit_log", new_callable=AsyncMock)
     @patch(
+        "app.api.v2.auth_routes.activate_provider_mfa_session", new_callable=AsyncMock
+    )
+    @patch(
         "app.api.v2.auth_routes.issue_provider_session_token", new_callable=AsyncMock
     )
     @patch("app.api.v2.auth_routes.complete_mfa_login", new_callable=AsyncMock)
     def test_mfa_verify_issues_bearer_token(
-        self, mock_complete, mock_issue, mock_audit
+        self, mock_complete, mock_issue, mock_activate, mock_audit
     ) -> None:
         context = sample_provider_context()
         mock_complete.return_value = ProviderAuthResult(context)
-        mock_issue.return_value = "final-session-token"
+        steps = []
+
+        async def record(**kwargs):
+            steps.append(kwargs["event_type"])
+            return True
+
+        async def issue(*args, **kwargs):
+            steps.append("stage")
+            return "final-session-token"
+
+        async def activate(*args):
+            steps.append("activate")
+            return True
+
+        mock_audit.side_effect = record
+        mock_issue.side_effect = issue
+        mock_activate.side_effect = activate
         payload = ProviderMfaVerifyRequest(
             mfa_token="mfa-pending-token", totp_code="123456"
         )
@@ -345,14 +368,192 @@ class TestMfaFlow(unittest.TestCase):
             user_agent="TestAgent/1.0",
             client_ip="10.0.0.1",
             mfa_verified_at=mock_issue.await_args.kwargs["mfa_verified_at"],
+            provisional=True,
         )
         self.assertIsNotNone(mock_issue.await_args.kwargs["mfa_verified_at"])
+        mock_activate.assert_awaited_once_with(
+            "final-session-token", context.provider.provider_id
+        )
         mock_complete.assert_awaited_once()
         _, kwargs = mock_complete.await_args
         self.assertEqual(kwargs["client_ip"], "10.0.0.1")
         self.assertEqual(
-            mock_audit.await_args.kwargs["event_type"], "PROVIDER_LOGIN_SUCCEEDED"
+            steps,
+            [
+                "PROVIDER_MFA_LOGIN_VERIFIED",
+                "stage",
+                "PROVIDER_MFA_LOGIN_ACTIVATION_AUTHORIZED",
+                "activate",
+            ],
         )
+        for value in (
+            "mfa-pending-token",
+            "123456",
+            "final-session-token",
+            "10.0.0.1",
+            "TestAgent/1.0",
+        ):
+            self.assertNotIn(value, repr(mock_audit.await_args_list))
+
+
+class TestMfaAuditGates(unittest.TestCase):
+    def setUp(self) -> None:
+        self.context = sample_provider_context()
+        self.payload = ProviderMfaVerifyRequest(
+            mfa_token="synthetic-pending-token", totp_code="818181"
+        )
+        self.request = MockRequest(
+            user_agent="SyntheticAgent", client_ip="192.0.2.55"
+        )
+        self.complete = self._mock("complete_mfa_login", ProviderAuthResult(self.context))
+        self.issue = self._mock("issue_provider_session_token", "staged-token")
+        self.audit = self._mock("append_audit_log", True)
+        self.activate = self._mock("activate_provider_mfa_session", True)
+        self.delete = self._mock("delete_provider_session_token", None)
+
+    def _mock(self, name, value):
+        patcher = patch(
+            f"app.api.v2.auth_routes.{name}", new_callable=AsyncMock
+        )
+        mocked = patcher.start()
+        self.addCleanup(patcher.stop)
+        mocked.return_value = value
+        return mocked
+
+    def _assert_denied(self, expected_code) -> None:
+        with self.assertRaises(HTTPException) as raised:
+            run(provider_mfa_verify(self.payload, self.request, db=AsyncMock()))
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertEqual(raised.exception.detail["error_code"], expected_code)
+
+    def test_same_client_trace_does_not_reuse_audit_evidence(self) -> None:
+        trace_token = trace_id_var.set("trace-" + "a" * 32)
+        try:
+            run(provider_mfa_verify(self.payload, self.request, db=AsyncMock()))
+            run(provider_mfa_verify(self.payload, self.request, db=AsyncMock()))
+        finally:
+            trace_id_var.reset(trace_token)
+        keys = [
+            call.kwargs["idempotency_key"]
+            for call in self.audit.await_args_list
+        ]
+        self.assertEqual(len(keys), 4)
+        self.assertEqual(len(set(keys)), 4)
+
+    def test_first_audit_false_never_stages_or_activates(self) -> None:
+        self.audit.return_value = False
+        self._assert_denied("PROVIDER_MFA_AUDIT_UNAVAILABLE")
+        self.audit.assert_awaited_once()
+        self.issue.assert_not_awaited()
+        self.activate.assert_not_awaited()
+        self.delete.assert_not_awaited()
+
+    def test_first_audit_exception_no_secret_and_never_stages(self) -> None:
+        self.audit.side_effect = RuntimeError("synthetic-pending-token 818181")
+        with self.assertLogs("nexa_logger", "WARNING") as logged:
+            self._assert_denied("PROVIDER_MFA_AUDIT_UNAVAILABLE")
+        self.issue.assert_not_awaited()
+        self.activate.assert_not_awaited()
+        self.assertNotIn("synthetic-pending-token", repr(logged.output))
+        self.assertNotIn("818181", repr(logged.output))
+
+    def test_second_audit_false_attempts_cleanup_without_activation(self) -> None:
+        self.audit.side_effect = [True, False]
+        self._assert_denied("PROVIDER_MFA_AUDIT_UNAVAILABLE")
+        self.issue.assert_awaited_once()
+        self.activate.assert_not_awaited()
+        self.delete.assert_awaited_once_with("staged-token")
+
+    def test_second_audit_exception_and_cleanup_exception_fail_closed(self) -> None:
+        self.audit.side_effect = [True, RuntimeError("818181")]
+        self.delete.side_effect = RuntimeError("staged-token 192.0.2.55")
+        with self.assertLogs("nexa_logger", "WARNING") as logged:
+            self._assert_denied("PROVIDER_MFA_AUDIT_UNAVAILABLE")
+        self.activate.assert_not_awaited()
+        self.delete.assert_awaited_once_with("staged-token")
+        for value in ("818181", "staged-token", "192.0.2.55", "SyntheticAgent"):
+            self.assertNotIn(value, repr(logged.output))
+
+    def test_stage_failure_does_not_claim_activation_authorization(self) -> None:
+        self.issue.side_effect = ConnectionError("synthetic backend down")
+        self._assert_denied("PROVIDER_MFA_SESSION_UNAVAILABLE")
+        self.audit.assert_awaited_once()
+        self.activate.assert_not_awaited()
+
+    def test_activation_denial_withholds_credentials_and_cleans_up(self) -> None:
+        self.activate.return_value = False
+        self._assert_denied("PROVIDER_MFA_SESSION_UNAVAILABLE")
+        self.assertEqual(self.audit.await_count, 2)
+        self.delete.assert_awaited_once_with("staged-token")
+
+    def test_web_second_audit_denial_sets_no_auth_cookie(self) -> None:
+        self.audit.side_effect = [True, False]
+        response = Response()
+        with self.assertRaises(HTTPException) as raised:
+            run(
+                provider_web_mfa_verify(
+                    ProviderWebMfaRequest(totp_code="818181"),
+                    self.request,
+                    response,
+                    pending_token="synthetic-pending-token",
+                    db=AsyncMock(),
+                )
+            )
+        self.assertEqual(raised.exception.status_code, 503)
+        self.assertFalse(set_cookie_headers(response))
+        self.activate.assert_not_awaited()
+        self.delete.assert_awaited_once_with("staged-token")
+
+
+class FakeMfaCleanupUnavailableRedis:
+    """In-memory test double, not proof of Redis durability or atomicity."""
+
+    def __init__(self):
+        self.data = {}
+
+    def setex(self, key, ttl, value):
+        self.data[key] = value
+        return True
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def delete(self, key):
+        raise ConnectionError("synthetic deletion unavailable")
+
+
+class TestFailedMfaAuditResidualSession(unittest.TestCase):
+    def test_failed_cleanup_leaves_no_resolvable_session(self) -> None:
+        fake = FakeMfaCleanupUnavailableRedis()
+        context = sample_provider_context()
+        payload = ProviderMfaVerifyRequest(
+            mfa_token="synthetic-pending-token", totp_code="818181"
+        )
+        with (
+            patch(
+                "app.services.provider_auth_service.get_redis_client", return_value=fake
+            ),
+            patch(
+                "app.api.v2.auth_routes.complete_mfa_login",
+                new_callable=AsyncMock,
+                return_value=ProviderAuthResult(context),
+            ),
+            patch(
+                "app.api.v2.auth_routes.append_audit_log",
+                new_callable=AsyncMock,
+                side_effect=[True, False],
+            ),
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                run(provider_mfa_verify(payload, MockRequest(), db=AsyncMock()))
+            self.assertEqual(raised.exception.status_code, 503)
+            self.assertEqual(len(fake.data), 1)
+            key = next(iter(fake.data))
+            self.assertTrue(key.startswith("provider_session:"))
+            token = key.removeprefix("provider_session:")
+            # Even if an undisclosed token were known, the residual record is
+            # non-authoritative after the failed audit and unsuccessful delete.
+            self.assertIsNone(run(resolve_provider_session_context(token)))
 
 
 class FakeReplayRedis:

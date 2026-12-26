@@ -1,4 +1,5 @@
 import asyncio
+import json
 import unittest
 import uuid
 from unittest.mock import AsyncMock, patch
@@ -310,8 +311,9 @@ class TestGetProviderContext(unittest.TestCase):
         self.assertEqual(result.affiliation, context.affiliation)
         self.assertIsNotNone(result.session_binding)
         mock_logger.warning.assert_called_once()
-        self.assertIn(
-            "SESSION_IP_ROTATION_DETECTED", str(mock_logger.warning.call_args)
+        self.assertEqual(
+            json.loads(mock_logger.warning.call_args.args[0]),
+            {"event": "SESSION_IP_ROTATION_DETECTED"},
         )
 
 

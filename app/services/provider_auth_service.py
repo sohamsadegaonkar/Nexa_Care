@@ -29,6 +29,7 @@ from app.core.security import (
     hash_client_ip,
     hash_user_agent,
 )
+from app.services.provider_mfa_anomaly import observe_rejection
 from app.models.provider import (
     AffiliationType,
     HospitalRegistry,
@@ -209,11 +210,9 @@ async def verify_totp_code_once(
     provider_id: uuid.UUID, secret: str, code: str, redis_client: Any | None = None
 ) -> bool:
     """Verify a TOTP code and atomically consume its accepted timestep."""
-    if not verify_totp_code(secret, code):
-        return False
     accepted_counter = _matched_totp_counter(secret, code)
     if accepted_counter is None:
-        accepted_counter = int(datetime.now(timezone.utc).timestamp() // 30)
+        return False
     return await _consume_totp_counter(
         provider_id, accepted_counter, redis_client=redis_client
     )
@@ -235,8 +234,8 @@ async def issue_mfa_pending_token(provider_id: uuid.UUID) -> str:
     return token
 
 
-async def resolve_mfa_pending_token(token: str) -> uuid.UUID | None:
-    """Load a provider_id from an MFA pending token, or None if invalid/expired."""
+async def consume_mfa_pending_token(token: str) -> uuid.UUID | None:
+    """Atomically read and burn an MFA pending token, including failed attempts."""
 
     clean_token = token.removeprefix("Bearer ").strip()
     if not clean_token:
@@ -244,7 +243,9 @@ async def resolve_mfa_pending_token(token: str) -> uuid.UUID | None:
 
     try:
         redis = get_redis_client()
-        cached = redis.get(f"{_MFA_PENDING_PREFIX}{clean_token}")
+        # GETDEL is atomic in the Redis 7 qualification baseline. If the
+        # store cannot acknowledge consumption, fail closed without a fallback.
+        cached = redis.getdel(f"{_MFA_PENDING_PREFIX}{clean_token}")
         if hasattr(cached, "__await__"):
             cached = await cached
         if not cached:
@@ -252,28 +253,12 @@ async def resolve_mfa_pending_token(token: str) -> uuid.UUID | None:
         if isinstance(cached, bytes):
             cached = cached.decode("utf-8")
         payload: dict[str, Any] = json.loads(cached)
-        if not payload.get("authenticated"):
+        if payload.get("authenticated") is not True:
             return None
         return uuid.UUID(str(payload["provider_id"]))
     except Exception:
+        logger.warning("MFA pending-token consumption unavailable; failing closed")
         return None
-
-
-async def delete_mfa_pending_token(token: str) -> None:
-    """Burn a used MFA pending token."""
-
-    try:
-        redis = get_redis_client()
-        delete_result = redis.delete(
-            f"{_MFA_PENDING_PREFIX}{token.removeprefix('Bearer ').strip()}"
-        )
-        if hasattr(delete_result, "__await__"):
-            await delete_result
-    except Exception as exc:
-        logger.warning(
-            "MFA pending-token deletion failed",
-            extra={"error_type": type(exc).__name__},
-        )
 
 
 async def issue_provider_session_token(
@@ -281,12 +266,21 @@ async def issue_provider_session_token(
     user_agent: str | None = None,
     client_ip: str | None = None,
     mfa_verified_at: datetime | None = None,
+    *,
+    provisional: bool = False,
 ) -> str:
-    """Mint an opaque Redis-backed session token bound to UA/IP."""
+    """Mint an opaque, UA/IP-bound session; provisional MFA is inactive."""
 
+    if provisional and (
+        mfa_verified_at is None
+        or mfa_verified_at.tzinfo is None
+        or mfa_verified_at.utcoffset() is None
+        or mfa_verified_at > datetime.now(timezone.utc)
+    ):
+        raise ValueError("Verified MFA required for provisional session")
     token = secrets.token_urlsafe(32)
     payload = {
-        "authenticated": True,
+        "authenticated": not provisional,
         "provider_id": str(provider_id),
         "ua_hash": hash_user_agent(user_agent),
         "ip_hash": hash_client_ip(client_ip),
@@ -296,12 +290,96 @@ async def issue_provider_session_token(
         ).isoformat(),
         "mfa_verified_at": mfa_verified_at.isoformat() if mfa_verified_at else None,
     }
+    if provisional:
+        payload["activation_pending"] = True
     redis = get_redis_client()
     key = f"{_PROVIDER_SESSION_PREFIX}{token}"
-    set_result = redis.setex(key, _PROVIDER_SESSION_TTL_SECONDS, json.dumps(payload))
-    if hasattr(set_result, "__await__"):
-        await set_result
+    if provisional:
+        try:
+            accepted = await _maybe_await(
+                redis.setex(key, _PROVIDER_SESSION_TTL_SECONDS, json.dumps(payload))
+            )
+            if accepted is not True:
+                raise RuntimeError("Provider session store did not acknowledge staging")
+        except Exception:
+            # Even if staging took effect before an ambiguous error, it is
+            # inactive. Best effort cleanup never makes it authenticated.
+            await delete_provider_session_token(token)
+            raise RuntimeError("Provider MFA session staging unavailable") from None
+    else:
+        set_result = redis.setex(key, _PROVIDER_SESSION_TTL_SECONDS, json.dumps(payload))
+        if hasattr(set_result, "__await__"):
+            await set_result
     return token
+
+
+_PROVIDER_SESSION_UPDATE_SCRIPT = """
+local previous = redis.call('GET', KEYS[1])
+if not previous or previous ~= ARGV[1] then return 0 end
+if redis.call('PTTL', KEYS[1]) <= 0 then return 0 end
+if redis.call('SET', KEYS[1], ARGV[2], 'XX', 'KEEPTTL') then return 1 end
+return 0
+"""
+
+
+async def _update_provider_session_if_unchanged(
+    redis: Any, key: str, previous: str | bytes, payload: dict[str, Any]
+) -> bool:
+    """Compare and update a live session without extending its original TTL."""
+    result = await _maybe_await(
+        redis.eval(
+            _PROVIDER_SESSION_UPDATE_SCRIPT,
+            1,
+            key,
+            previous,
+            json.dumps(payload, sort_keys=True),
+        )
+    )
+    return type(result) is int and result == 1
+
+
+async def activate_provider_mfa_session(token: str, provider_id: uuid.UUID) -> bool:
+    """Activate a staged MFA session only after both required audits.
+
+    Callers must never return the token on failure, including an ambiguous
+    store outcome. The compare-and-update must not resurrect an expired or
+    revoked session, extend its lifetime, or activate another provider.
+    """
+    clean_token = token.removeprefix("Bearer ").strip()
+    if not clean_token:
+        return False
+    try:
+        redis = get_redis_client()
+        key = f"{_PROVIDER_SESSION_PREFIX}{clean_token}"
+        previous = await _maybe_await(redis.get(key))
+        if not previous:
+            return False
+        payload = json.loads(previous)
+        if (
+            not isinstance(payload, dict)
+            or payload.get("authenticated") is not False
+            or payload.get("activation_pending") is not True
+            or payload.get("provider_id") != str(provider_id)
+        ):
+            return False
+        expires_at = datetime.fromisoformat(payload["expires_at"])
+        verified_at = datetime.fromisoformat(payload["mfa_verified_at"])
+        now = datetime.now(timezone.utc)
+        if (
+            expires_at.tzinfo is None
+            or expires_at.utcoffset() is None
+            or expires_at <= now
+            or verified_at.tzinfo is None
+            or verified_at.utcoffset() is None
+            or verified_at > now
+        ):
+            return False
+        payload["authenticated"] = True
+        del payload["activation_pending"]
+        return await _update_provider_session_if_unchanged(redis, key, previous, payload)
+    except Exception:
+        logger.warning("Provider MFA session activation unavailable; failing closed")
+        return False
 
 
 async def revoke_provider_auth_sessions(provider_id: uuid.UUID) -> int:
@@ -353,7 +431,10 @@ async def resolve_provider_session_context(token: str) -> dict[str, Any] | None:
         if isinstance(cached, bytes):
             cached = cached.decode("utf-8")
         payload: dict[str, Any] = json.loads(cached)
-        if not payload.get("authenticated"):
+        if (
+            payload.get("authenticated") is not True
+            or payload.get("activation_pending", False) is not False
+        ):
             return None
         return payload
     except Exception:
@@ -367,27 +448,25 @@ async def mark_provider_session_mfa_verified(
     clean_token = token.removeprefix("Bearer ").strip()
     if not clean_token:
         return False
-    redis = get_redis_client()
-    key = f"{_PROVIDER_SESSION_PREFIX}{clean_token}"
-    cached = await _maybe_await(redis.get(key))
-    if not cached:
-        return False
-    if isinstance(cached, bytes):
-        cached = cached.decode("utf-8")
     try:
-        payload = json.loads(cached)
-    except (TypeError, json.JSONDecodeError):
+        redis = get_redis_client()
+        key = f"{_PROVIDER_SESSION_PREFIX}{clean_token}"
+        previous = await _maybe_await(redis.get(key))
+        if not previous:
+            return False
+        payload = json.loads(previous)
+        if (
+            not isinstance(payload, dict)
+            or payload.get("provider_id") != str(provider_id)
+            or payload.get("authenticated") is not True
+            or payload.get("activation_pending", False) is not False
+        ):
+            return False
+        payload["mfa_verified_at"] = datetime.now(timezone.utc).isoformat()
+        return await _update_provider_session_if_unchanged(redis, key, previous, payload)
+    except Exception:
+        logger.warning("Provider step-up session update unavailable; failing closed")
         return False
-    if str(payload.get("provider_id")) != str(provider_id) or not payload.get(
-        "authenticated"
-    ):
-        return False
-    ttl = await _maybe_await(redis.ttl(key))
-    if not isinstance(ttl, int) or ttl <= 0:
-        return False
-    payload["mfa_verified_at"] = datetime.now(timezone.utc).isoformat()
-    await _maybe_await(redis.setex(key, ttl, json.dumps(payload, sort_keys=True)))
-    return True
 
 
 async def resolve_provider_session_token(token: str) -> uuid.UUID | None:
@@ -685,7 +764,6 @@ async def authenticate_provider_password(
                 json.dumps(
                     {
                         "event": "provider_auth_mfa_enabled_without_secret",
-                        "provider_id": str(credential.provider_id),
                     }
                 )
             )
@@ -804,8 +882,7 @@ async def complete_mfa_login(
     rejected before any further DB work is done.
     """
 
-    provider_id = await resolve_mfa_pending_token(mfa_token)
-    await delete_mfa_pending_token(mfa_token)
+    provider_id = await consume_mfa_pending_token(mfa_token)
 
     if provider_id is None:
         return ProviderAuthResult(None, ProviderAuthFailure.MFA_SESSION_EXPIRED)
@@ -829,14 +906,11 @@ async def complete_mfa_login(
         return ProviderAuthResult(None, ProviderAuthFailure.MFA_NOT_CONFIGURED)
 
     accepted_counter = _matched_totp_counter(mfa_secret, totp_code)
-    if accepted_counter is None:
+    if accepted_counter is None or not await _consume_totp_counter(
+        provider_id, accepted_counter
+    ):
         count = await _record_failed_mfa_attempt(provider_id, ip_hash)
-        if count >= _MAX_FAILED_MFA_ATTEMPTS:
-            return ProviderAuthResult(None, ProviderAuthFailure.MFA_RATE_LIMITED)
-        return ProviderAuthResult(None, ProviderAuthFailure.MFA_INVALID_CODE)
-
-    if not await _consume_totp_counter(provider_id, accepted_counter):
-        count = await _record_failed_mfa_attempt(provider_id, ip_hash)
+        await observe_rejection(provider_id)
         if count >= _MAX_FAILED_MFA_ATTEMPTS:
             return ProviderAuthResult(None, ProviderAuthFailure.MFA_RATE_LIMITED)
         return ProviderAuthResult(None, ProviderAuthFailure.MFA_INVALID_CODE)

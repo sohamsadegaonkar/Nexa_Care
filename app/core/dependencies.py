@@ -408,8 +408,6 @@ async def get_provider_context(
                 json.dumps(
                     {
                         "event": "SESSION_IP_ROTATION_DETECTED",
-                        "provider_id": str(result.context.provider.provider_id),
-                        "ip_hash": hash_client_ip(client_ip),
                     }
                 )
             )
@@ -488,8 +486,6 @@ async def get_current_provider(
                 json.dumps(
                     {
                         "event": "SESSION_IP_ROTATION_DETECTED",
-                        "provider_id": str(result.context.provider.provider_id),
-                        "ip_hash": hash_client_ip(client_ip),
                     }
                 )
             )
@@ -603,8 +599,6 @@ async def get_provider_trust_route_principal(
             json.dumps(
                 {
                     "event": "SESSION_IP_ROTATION_DETECTED",
-                    "provider_id": str(provider_id),
-                    "ip_hash": current_ip_hash,
                 }
             )
         )
@@ -765,8 +759,6 @@ async def get_provider_step_up_principal(
             json.dumps(
                 {
                     "event": "SESSION_IP_ROTATION_DETECTED",
-                    "provider_id": str(provider_id),
-                    "ip_hash": current_ip_hash,
                 }
             )
         )
