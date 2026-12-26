@@ -16,6 +16,7 @@ from app.core.dependencies import (
     ProviderStepUpPrincipal,
     get_provider_step_up_principal,
 )
+from app.core.request_context import trace_id_var
 from app.core.security import hash_client_ip, hash_user_agent
 from app.security.audit_context import AuditDomain
 
@@ -307,11 +308,27 @@ async def test_step_up_principal_ip_rotation_allowed_with_warning(caplog):
         AsyncMock(return_value=session_data),
     ):
         with caplog.at_level(logging.WARNING, logger="nexa_logger"):
-            principal = await get_provider_step_up_principal(request=req, credentials=creds)
+            principal = await get_provider_step_up_principal(
+                request=req, credentials=creds
+            )
             assert principal.provider_id == pid
-            assert any(
-                "SESSION_IP_ROTATION_DETECTED" in record.message
+            warnings = [
+                record.message
                 for record in caplog.records
+                if "SESSION_IP_ROTATION_DETECTED" in record.message
+            ]
+            assert len(warnings) == 1
+            assert all(
+                raw not in warnings[0]
+                for raw in (
+                    str(pid),
+                    "10.0.0.1",
+                    hash_client_ip("10.0.0.1"),
+                    "192.168.1.1",
+                    session_data["ip_hash"],
+                    ua,
+                    "test-token",
+                )
             )
 
 
@@ -673,3 +690,21 @@ async def test_verify_action_success_path():
                         assert call_kwargs["target_id"] == str(pid)
                         assert call_kwargs["audit_context"].domain == AuditDomain.AUTH
                         mock_refresh.assert_called_once_with("valid-tok", pid)
+                        # Repeat a client trace over separate modeled accepted TOTP steps.
+                        trace = trace_id_var.set("trace-" + "b" * 32)
+                        try:
+                            for code in ("654321", "345678"):
+                                res = await verify_action_mfa(
+                                    payload=VerifyActionRequest(code=code),
+                                    principal=principal,
+                                    db=mock_db,
+                                )
+                                assert res == {"verified": True}
+                        finally:
+                            trace_id_var.reset(trace)
+                        keys = [
+                            call.kwargs["idempotency_key"]
+                            for call in mock_audit.await_args_list
+                        ]
+                        assert len(set(keys)) == 3
+                        assert mock_refresh.await_count == 3

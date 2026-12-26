@@ -65,7 +65,7 @@ async def test_bound_account_not_ip_agent_or_claim(window, monkeypatch, caplog):
     local = FakeRedis()
     monkeypatch.setattr(auth, "get_redis_client", lambda: local)
     monkeypatch.setattr(
-        auth, "resolve_mfa_pending_token", AsyncMock(return_value=provider.id)
+        auth, "consume_mfa_pending_token", AsyncMock(return_value=provider.id)
     )
     monkeypatch.setattr(
         auth, "load_provider_with_affiliations", AsyncMock(return_value=provider)
@@ -143,21 +143,21 @@ async def test_no_session_returned_without_both_audits(stage, monkeypatch, windo
         side_effect=RuntimeError() if stage == "mint" else None,
     )
     burn = AsyncMock()
+    activate = AsyncMock(return_value=True)
     monkeypatch.setattr(routes, "append_audit_log", audit)
     monkeypatch.setattr(routes, "issue_provider_session_token", issue)
     monkeypatch.setattr(routes, "delete_provider_session_token", burn)
+    monkeypatch.setattr(routes, "activate_provider_mfa_session", activate)
     payload = routes.ProviderMfaVerifyRequest(mfa_token="pending", totp_code="000000")
     operation = routes.provider_mfa_verify(payload, MockRequest(), db=AsyncMock())
     if stage == "success":
         assert (await operation).access_token == "fixture-session"
-    elif stage in ("mint", "exception"):
-        with pytest.raises(RuntimeError):
-            await operation
     else:
         with pytest.raises(HTTPException) as exc:
             await operation
         assert exc.value.status_code == 503
     assert issue.await_count == int(stage != "verification")
+    assert activate.await_count == int(stage == "success")
     assert (
         audit.await_args_list[0].kwargs["event_type"] == "PROVIDER_MFA_LOGIN_VERIFIED"
     )

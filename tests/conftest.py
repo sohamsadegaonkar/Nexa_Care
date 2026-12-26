@@ -210,6 +210,17 @@ class FakeRedis:
             payload["status"] = "pending"
             self.data[key] = json.dumps(payload)
             return 1
+        if numkeys == 1 and "'XX', 'KEEPTTL'" in script:
+            key = keys[0]
+            raw = await self.get(key)
+            if (
+                raw is None
+                or raw != argv[0]
+                or self.ttls.get(key, 0) <= time.time()
+            ):
+                return 0
+            self.data[key] = argv[1]
+            return 1
         if numkeys == 1 and "DEL" in script:  # compare-and-delete lock release
             key = keys[0]
             if self.data.get(key) == argv[0]:

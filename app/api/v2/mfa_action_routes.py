@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
@@ -144,6 +145,8 @@ async def verify_action_mfa(
         event_type="PROVIDER_STEP_UP_MFA_VERIFIED",
         target_id=str(principal.provider_id),
         status="SUCCESS",
+        # Client-chosen trace IDs cannot identify an authorization attempt.
+        idempotency_key=f"provider_step_up_mfa:{uuid4().hex}",
         metadata={
             "assurance": "totp",
             "session_bound": True,

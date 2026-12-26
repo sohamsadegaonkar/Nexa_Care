@@ -240,6 +240,42 @@ class TestProviderPasswordAuthentication(unittest.TestCase):
         self.assertEqual(result.failure, ProviderAuthFailure.INVALID_CREDENTIALS)
         mock_verify.assert_called_once_with("bad", "canonical-hash")
 
+    @patch("app.services.provider_auth_service.logger")
+    @patch(
+        "app.services.provider_auth_service.issue_mfa_pending_token",
+        new_callable=AsyncMock,
+    )
+    @patch("app.services.provider_auth_service.decrypt_mfa_secret", return_value=None)
+    @patch(
+        "app.services.provider_auth_service.verify_provider_password", return_value=True
+    )
+    @patch("app.services.provider_auth_service.load_credential_by_login")
+    def test_mfa_missing_secret_fails_closed_and_logs_only_event(
+        self, mock_load, mock_verify, mock_decrypt, mock_pending, mock_logger
+    ):
+        import json
+
+        provider, _, _ = make_provider_rows()
+        credential = make_credential(provider)
+        credential.mfa_enabled = True
+        credential.mfa_secret_encrypted = None
+        mock_load.return_value = credential
+
+        result = run(
+            authenticate_provider_password(
+                AsyncMock(), provider.contact_email, "synthetic-password", None
+            )
+        )
+
+        self.assertEqual(result.failure, ProviderAuthFailure.MFA_NOT_CONFIGURED)
+        self.assertIsNone(result.context)
+        mock_pending.assert_not_awaited()
+        mock_logger.critical.assert_called_once()
+        self.assertEqual(
+            json.loads(mock_logger.critical.call_args.args[0]),
+            {"event": "provider_auth_mfa_enabled_without_secret"},
+        )
+
     @patch("app.services.provider_auth_service.load_credential_by_login")
     def test_disabled_provider_status_is_rejected(self, mock_load) -> None:
         provider, _, _ = make_provider_rows()
@@ -409,29 +445,23 @@ class TestProviderSessionRefresh(unittest.TestCase):
 
 class TestMfaCompositeLockout(unittest.TestCase):
     @patch(
-        "app.services.provider_auth_service.delete_mfa_pending_token",
+        "app.services.provider_auth_service.consume_mfa_pending_token",
         new_callable=AsyncMock,
     )
-    @patch(
-        "app.services.provider_auth_service.resolve_mfa_pending_token",
-        new_callable=AsyncMock,
-    )
-    def test_missing_pending_token_is_reported_as_expired(
-        self, mock_resolve, mock_delete
-    ):
-        mock_resolve.return_value = None
+    def test_missing_pending_token_is_reported_as_expired(self, mock_consume):
+        mock_consume.return_value = None
 
         result = run(complete_mfa_login(AsyncMock(), "expired-token", "000000", None))
 
         self.assertEqual(result.failure, ProviderAuthFailure.MFA_SESSION_EXPIRED)
-        mock_delete.assert_awaited_once_with("expired-token")
+        mock_consume.assert_awaited_once_with("expired-token")
 
     @patch("app.services.provider_auth_service.get_redis_client")
     @patch("app.services.provider_auth_service.load_provider_with_affiliations")
     @patch("app.services.provider_auth_service.decrypt_mfa_secret")
-    @patch("app.services.provider_auth_service.verify_totp_code")
+    @patch("app.services.provider_auth_service._matched_totp_counter")
     @patch(
-        "app.services.provider_auth_service.resolve_mfa_pending_token",
+        "app.services.provider_auth_service.consume_mfa_pending_token",
         new_callable=AsyncMock,
     )
     def test_failed_mfa_tracks_composite_key_and_rate_limits(
@@ -451,7 +481,7 @@ class TestMfaCompositeLockout(unittest.TestCase):
         provider.credential = credential
         mock_load.return_value = provider
         mock_decrypt.return_value = "secret"
-        mock_verify_totp.return_value = False
+        mock_verify_totp.return_value = None
         mock_resolve.return_value = provider.id
         fake_redis = FakeRedis()
         mock_redis.return_value = fake_redis
@@ -470,6 +500,31 @@ class TestMfaCompositeLockout(unittest.TestCase):
 
         key = f"mfa_fails:{provider.id}:{ip_hash}"
         self.assertEqual(fake_redis._store.get(key), _MAX_FAILED_MFA_ATTEMPTS)
+
+
+class TestMfaExactCounter(unittest.TestCase):
+    @patch("app.services.provider_auth_service._consume_totp_counter")
+    @patch("app.services.provider_auth_service._matched_totp_counter")
+    def test_accepted_counter_is_matched_once(self, match, consume):
+        # A second wall-clock evaluation would cross the valid window edge.
+        # The implementation must consume precisely the first accepted counter.
+        from app.services.provider_auth_service import verify_totp_code_once
+
+        provider = uuid.uuid4()
+        match.side_effect = [41, None]
+        consume.return_value = True
+        self.assertTrue(run(verify_totp_code_once(provider, "fixture", "000000")))
+        match.assert_called_once_with("fixture", "000000")
+        consume.assert_awaited_once_with(provider, 41, redis_client=None)
+
+    @patch("app.services.provider_auth_service._consume_totp_counter")
+    @patch("app.services.provider_auth_service._matched_totp_counter")
+    def test_unmatched_code_never_consumes_current_counter(self, match, consume):
+        from app.services.provider_auth_service import verify_totp_code_once
+
+        match.return_value = None
+        self.assertFalse(run(verify_totp_code_once(uuid.uuid4(), "fixture", "000000")))
+        consume.assert_not_awaited()
 
 
 if __name__ == "__main__":

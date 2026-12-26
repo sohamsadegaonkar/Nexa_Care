@@ -53,6 +53,7 @@ from app.models.patient_auth_identity import PatientAuthIdentity
 from app.models.provider_context import ProviderContext
 from app.services.provider_auth_service import (
     ProviderAuthFailure,
+    activate_provider_mfa_session,
     authenticate_provider_password,
     complete_mfa_login,
     delete_provider_session_token,
@@ -933,13 +934,24 @@ async def _issue_login_response(
     user_agent: str | None = None,
     client_ip: str | None = None,
     mfa_verified_at: datetime | None = None,
+    *,
+    provisional: bool = False,
 ) -> ProviderLoginResponse:
-    token = await issue_provider_session_token(
-        context.provider.provider_id,
-        user_agent=user_agent,
-        client_ip=client_ip,
-        mfa_verified_at=mfa_verified_at,
-    )
+    if provisional:
+        token = await issue_provider_session_token(
+            context.provider.provider_id,
+            user_agent=user_agent,
+            client_ip=client_ip,
+            mfa_verified_at=mfa_verified_at,
+            provisional=True,
+        )
+    else:
+        token = await issue_provider_session_token(
+            context.provider.provider_id,
+            user_agent=user_agent,
+            client_ip=client_ip,
+            mfa_verified_at=mfa_verified_at,
+        )
     expires_at = datetime.now(timezone.utc) + timedelta(
         seconds=_PROVIDER_SESSION_TTL_SECONDS
     )
@@ -1065,7 +1077,6 @@ async def provider_login(
                 json.dumps(
                     {
                         "event": "provider_login_mfa_not_configured",
-                        "provider_login_hash": identifier_hash,
                     }
                 )
             )
@@ -1144,43 +1155,84 @@ async def provider_mfa_verify(
             detail=_detail_for_failure(result.failure),
         )
 
-    # Verification and session creation are distinct. Never claim a successful
-    # login if the session store fails, or mint a session without an audit.
+    # The two durable audit gates are distinct from session activation.
     verified_at = datetime.now(timezone.utc)
-    if not await append_audit_log(
-        audit_context=current_audit_context(AuditDomain.AUTH),
-        actor_uid=result.context.actor_uid,
-        event_type="PROVIDER_MFA_LOGIN_VERIFIED",
-        target_id=str(result.context.hospital.hospital_id),
-        status="SUCCESS",
-    ):
+    # Trace IDs may be supplied by clients; never deduplicate separate
+    # authentication attempts on the same inbound trace ID.
+    audit_attempt_id = uuid.uuid4().hex
+    try:
+        verified_recorded = await append_audit_log(
+            audit_context=current_audit_context(AuditDomain.AUTH),
+            actor_uid=result.context.actor_uid,
+            event_type="PROVIDER_MFA_LOGIN_VERIFIED",
+            target_id=str(result.context.hospital.hospital_id),
+            status="SUCCESS",
+            idempotency_key=f"provider_mfa_verified:{audit_attempt_id}",
+        )
+    except Exception:
+        logger.warning("Provider MFA verification audit unavailable")
+        verified_recorded = False
+    if verified_recorded is not True:
         raise HTTPException(
             503, detail={"error_code": "PROVIDER_MFA_AUDIT_UNAVAILABLE"}
         )
-    response = await _issue_login_response(
-        result.context, user_agent, client_ip, mfa_verified_at=verified_at
-    )
-    recorded = False
     try:
-        recorded = await append_audit_log(
-            audit_context=current_audit_context(AuditDomain.AUTH),
-            actor_uid=result.context.actor_uid,
-            event_type="PROVIDER_LOGIN_SUCCEEDED",
-            target_id=str(result.context.hospital.hospital_id),
-            status="SUCCESS",
-            metadata={
-                "provider_uid": result.context.actor_uid,
-                "hospital_id": str(result.context.hospital.hospital_id),
-                "expires_at": response.expires_at.isoformat(),
-                "mfa_verified": True,
-            },
+        response = await _issue_login_response(
+            result.context,
+            user_agent,
+            client_ip,
+            mfa_verified_at=verified_at,
+            provisional=True,
         )
+    except Exception:
+        logger.warning("Provider MFA session staging unavailable")
+        raise HTTPException(
+            503, detail={"error_code": "PROVIDER_MFA_SESSION_UNAVAILABLE"}
+        ) from None
+
+    activated = False
+    try:
+        # An activation authorization is not a claim that Redis activated
+        # the session or that the client received a response.
+        try:
+            recorded = await append_audit_log(
+                audit_context=current_audit_context(AuditDomain.AUTH),
+                actor_uid=result.context.actor_uid,
+                event_type="PROVIDER_MFA_LOGIN_ACTIVATION_AUTHORIZED",
+                target_id=str(result.context.hospital.hospital_id),
+                status="SUCCESS",
+                idempotency_key=f"provider_mfa_activation:{audit_attempt_id}",
+                metadata={"assurance": "totp", "activation_pending": True},
+            )
+        except Exception:
+            logger.warning("Provider MFA activation audit unavailable")
+            recorded = False
+        if recorded is not True:
+            raise HTTPException(
+                503, detail={"error_code": "PROVIDER_MFA_AUDIT_UNAVAILABLE"}
+            )
+        try:
+            activated = (
+                await activate_provider_mfa_session(
+                    response.access_token, result.context.provider.provider_id
+                )
+            ) is True
+        except Exception:
+            logger.warning("Provider MFA session activation unavailable")
+        if not activated:
+            raise HTTPException(
+                503, detail={"error_code": "PROVIDER_MFA_SESSION_UNAVAILABLE"}
+            )
+        return response
     finally:
-        if not recorded:
-            await delete_provider_session_token(response.access_token)
-    if not recorded:
-        raise HTTPException(503, detail={"error_code": "PROVIDER_MFA_AUDIT_UNAVAILABLE"})
-    return response
+        if not activated:
+            # Deletion is hygiene; an unactivated record is non-authoritative.
+            # If activation acknowledgement was lost, both audits are durable
+            # and the token is still withheld.
+            try:
+                await delete_provider_session_token(response.access_token)
+            except Exception:
+                logger.warning("Provider MFA provisional session cleanup unavailable")
 
 
 @router.post("/web/login", response_model=ProviderWebLoginState)
@@ -1555,7 +1607,6 @@ async def provider_mfa_setup(
                 json.dumps(
                     {
                         "event": "provider_mfa_setup_throttled",
-                        "provider_id": str(provider.provider.provider_id),
                         "elapsed_seconds": int(elapsed.total_seconds()),
                     }
                 )
@@ -1569,7 +1620,6 @@ async def provider_mfa_setup(
             json.dumps(
                 {
                     "event": "provider_mfa_setup_overwriting_stale_secret",
-                    "provider_id": str(provider.provider.provider_id),
                     "stale_age_seconds": int(elapsed.total_seconds()),
                 }
             )

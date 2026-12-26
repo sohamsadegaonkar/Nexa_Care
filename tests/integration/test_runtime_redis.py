@@ -266,3 +266,26 @@ async def test_mfa_shadow_atomic_window_and_replay_independence(real_redis):
     finally:
         for item in (key, window.key(peer), f"mfa_totp_used:{provider}:1"):
             await real_redis.delete(item)
+
+
+@pytest.mark.asyncio
+async def test_mfa_shadow_actual_expiry_resets_fixed_window(real_redis):
+    """Disposable per-key expiry only; never change shared server settings."""
+    from app.services.provider_mfa_anomaly import FailureWindow, Signal
+
+    window = FailureWindow(real_redis, bytes(range(32)), 2, 5)
+    provider = uuid.uuid4()
+    key = window.key(provider)
+    try:
+        assert await window.observe(provider) is Signal.BELOW
+        assert await window.observe(provider) is Signal.CROSSING
+        await real_redis.pexpire(key, 100)
+
+        async def wait_expiry():
+            while await real_redis.exists(key):
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(wait_expiry(), 5)
+        assert await window.observe(provider) is Signal.BELOW
+    finally:
+        await real_redis.delete(key)
